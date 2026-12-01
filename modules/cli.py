@@ -46,6 +46,8 @@ def build_parser():
     parser.add_argument("--restore-plugins-manual", action="store_true",
                         help="Prompt y/n for each plugin instead of restoring all (default: False) "
                              "(used only with --restore-plugins)")
+    parser.add_argument("--skip-disk-space-check", action="store_true",
+                        help="Start even if the estimated backup, dump and clone sizes do not fit on disk (default: False)")
     parser.add_argument("--dry-run", action="store_true",
                         help="Run in dry run mode, no changes are made and root is not required (default: False)")
     return parser

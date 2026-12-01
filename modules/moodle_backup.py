@@ -24,7 +24,7 @@ def is_within(path, parent):
     return path == parent or path.startswith(parent.rstrip(os.sep) + os.sep)
 
 
-def _tree_size(path):
+def tree_size(path):
     """Total size in bytes of the files below path. Symlinks count as themselves
     (lstat), so dangling links don't raise; unreadable entries are skipped."""
     total = 0
@@ -36,6 +36,15 @@ def _tree_size(path):
                 pass
     return total
 
+
+# Regenerable moodledata folders a full backup leaves out (relative to path).
+FULL_BACKUP_EXCLUDES = (
+    'moodledata/cache',
+    'moodledata/localcache',
+    'moodledata/sessions',
+    'moodledata/temp',
+    'moodledata/trashdir',
+)
 
 # Timestamp format used in backup folder and dump file names (time.strftime).
 _TIMESTAMP_RE = r"\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2}"
@@ -126,11 +135,7 @@ class MoodleBackupManager:
         backup_folder = os.path.join(self.folder_backup_path, name)
 
         exclude_args = [
-            '--exclude', 'moodledata/cache',
-            '--exclude', 'moodledata/localcache',
-            '--exclude', 'moodledata/sessions',
-            '--exclude', 'moodledata/temp',
-            '--exclude', 'moodledata/trashdir',
+            *(arg for excluded in FULL_BACKUP_EXCLUDES for arg in ('--exclude', excluded)),
             *self._own_output_excludes(source_path),
         ] if full_backup else []
 
@@ -159,7 +164,7 @@ class MoodleBackupManager:
             os.rename(staged, backup_folder)
             os.rmdir(container)
             success = True
-            size = _tree_size(backup_folder)
+            size = tree_size(backup_folder)
             logging.info(f"Backup completed and saved in {backup_folder} - ({size / (1024 * 1024 * 1024):.2f} GB)")
             self.backup_folder = backup_folder
         except subprocess.CalledProcessError as e:
@@ -174,6 +179,30 @@ class MoodleBackupManager:
 
         self.runtime_backup = int(time.time() - start)
         return success
+
+    def estimate_backup_size(self, full_backup):
+        """Bytes a directory backup will copy, skipping what dir_backup() excludes:
+        the regenerable moodledata folders and this tool's own backups and dumps."""
+        source = self.path if full_backup else self.clone_path
+        if not full_backup:
+            return tree_size(source)
+        source = os.path.realpath(source)
+        skip_dirs = {os.path.realpath(os.path.join(source, excluded)) for excluded in FULL_BACKUP_EXCLUDES}
+        backup_dir = os.path.realpath(self.folder_backup_path)
+        dump_dir = os.path.realpath(self.db_dump_path) if self.db_dump_path else None
+        backup_prefix = f"{self.moodle}_bak_"
+        total = 0
+        for root, dirs, files in os.walk(source):
+            dirs[:] = [d for d in dirs if os.path.join(root, d) not in skip_dirs
+                       and not (root == backup_dir and d.startswith(backup_prefix))]
+            for name in files:
+                if root == dump_dir and name.endswith(".sql"):
+                    continue
+                try:
+                    total += os.lstat(os.path.join(root, name)).st_size
+                except OSError:
+                    pass
+        return total
 
     def prune_old_backups(self, keep, dbname=None):
         """Delete all but the newest `keep` directory backups and DB dumps.

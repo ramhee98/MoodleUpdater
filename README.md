@@ -12,6 +12,11 @@
   - Perform a full or partial backup of your Moodle directory with `rsync -a`, which keeps symlinks, permissions, ownership and timestamps.
   - Backup the Moodle database using `mariadb-dump` / `mysqldump`.
 
+- **Disk Space Check**:
+  - Before anything is changed, the script estimates how much space the directory backup (same exclusions as rsync), the database dump (database size from `information_schema`) and the new code (size of the current code folder, built next to it) need. Needs on the same filesystem are added up, since these run at the same time.
+  - If a filesystem has less free space than that plus a 10% margin, the run stops with exit code 1 and nothing is changed. `--skip-disk-space-check` continues anyway, a dry run only warns.
+  - A full backup walks the whole Moodle folder, including `moodledata`, to estimate its size; on very large sites this takes a while.
+
 - **Git Integration**:
   - Clone the configured Moodle repository (for example from GitHub).
   - Checkout specific branches and sync submodules.
@@ -61,6 +66,7 @@
     - `cli.py` - Command-line options and the "flag or prompt" logic
     - `config_manager.py` - Manages configuration file operations
     - `db_tools.py` - MySQL/MariaDB client helpers (tool detection, connection check)
+    - `disk_space.py` - Free disk space check before the update starts
     - `git_manager.py` - Handles all Git-related operations
     - `moodle_backup.py` - Manages backup operations
     - `moodle_version.py` - Version checking and comparison
@@ -194,6 +200,7 @@ python3 moodle_updater.py [options]
 - `--restore-submodules` - Restore git submodules from backup (default: False) (requires --directory-backup enabled) (automatically sets --sync-submodules-off to True)
 - `--restore-plugins` - Copy third-party plugins present in the directory backup but missing from the new clone (requires --directory-backup and --git-clone enabled)
 - `--restore-plugins-manual` - Prompt y/n for each plugin instead of restoring all of them (default: False) (used only with --restore-plugins; requires interactive mode)
+- `--skip-disk-space-check` - Start even if the disk space check fails (default: False). See Disk Space Check under Features.
 - `--dry-run` - Run in dry run mode without making any changes (default: False). Does not require root. See [Dry Run](#dry-run).
 
 `--restore-submodules` and `--restore-plugins` always restore from the directory backup made in the same run, never from an older backup that happens to be on disk.

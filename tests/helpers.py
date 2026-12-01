@@ -224,6 +224,10 @@ class Site:
         wrapper = ("import sys, runpy\n"
                    "import modules.application_setup as setup\n"
                    "setup.running_as_root = lambda: True\n"
+                   "import os, shutil\n"
+                   "if os.environ.get('FAKE_DISK_FREE'):\n"
+                   "    _free = int(os.environ['FAKE_DISK_FREE'])\n"
+                   "    shutil.disk_usage = lambda path: shutil._ntuple_diskusage(_free, 0, _free)\n"
                    "sys.argv = ['moodle_updater.py'] + sys.argv[1:]\n"
                    "runpy.run_path('moodle_updater.py', run_name='__main__')\n")
         return subprocess.run([sys.executable, "-c", wrapper, *args], cwd=self.app, env=env,

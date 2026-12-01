@@ -14,11 +14,13 @@ from functools import partial
 from modules.application_setup import ApplicationSetup
 from modules.cli import parse_args, resolve_option
 from modules.db_tools import check_db_connection
-from modules.moodle_backup import DEFAULT_CONFIG_PHP_MODE, MoodleBackupManager, is_within
+from modules.disk_space import check_disk_space
+from modules.moodle_backup import DEFAULT_CONFIG_PHP_MODE, MoodleBackupManager, is_within, tree_size
 from modules.config_manager import SEPARATOR, ConfigManager
 from modules.moodle_version import MoodleVersionChecker
 from modules.service_manager import ServiceManager
 from modules.steps import run_step, run_steps_concurrently
+from modules.system_monitor import SystemMonitor
 
 
 # Root-only runtime directory for instance locks (real runs always run as root).
@@ -212,6 +214,25 @@ def read_keep_backups(config):
                       "(0 or empty keeps all backups).")
         sys.exit(1)
     return keep
+
+
+def estimate_space_needs(backup_manager, dir_backup, full_backup, git_clone, db_dump, db_dump_path, db=None):
+    """(label, location, bytes) for everything this run will write. db is
+    (dbname, dbuser, dbpass, dbhost), or None to skip the database size query."""
+    needs = []
+    if dir_backup:
+        needs.append(("directory backup", backup_manager.folder_backup_path,
+                      backup_manager.estimate_backup_size(full_backup)))
+    if git_clone and os.path.isdir(backup_manager.clone_path):
+        # The new tree is built next to the live one, which stays until the swap.
+        needs.append(("new code", backup_manager.path, tree_size(backup_manager.clone_path)))
+    if db_dump and db is not None:
+        size_mb = SystemMonitor().get_database_size_mb(db[0], db[1], db[2], db[3])
+        if size_mb is None:
+            logging.warning("Could not determine the database size; the dump is left out of the disk space check.")
+        else:
+            needs.append(("database dump", db_dump_path, int(size_mb * 1024 * 1024)))
+    return needs
 
 
 def read_db_settings(config, configphppath, non_interactive):
@@ -468,6 +489,24 @@ def main():
     if moodle_cli_upgrade:
         moodle_maintenance_mode_flag = resolve_option(args.enable_maintenance_mode, "Enable Moodle Maintenance Mode during Moodle CLI Upgrade?", "y", non_interactive)
         force_continue = resolve_option(args.force_continue, "Auto-continue even if Moodle system check reports errors?", "n", non_interactive)
+
+    # Before anything is changed: a disk that fills up halfway through the backup,
+    # dump or clone leaves the run failed and the server short of space.
+    if dir_backup or git_clone or db_dump:
+        logging.info("Estimating the disk space needed...")
+        needs = estimate_space_needs(
+            backup_manager, dir_backup, full_backup, git_clone, db_dump, db_dump_path,
+            # A dry run never connects to the database.
+            db=(dbname, dbuser, dbpass, dbhost) if db_dump and not dry_run else None)
+        if not check_disk_space(needs):
+            if args.skip_disk_space_check:
+                logging.warning("Continuing despite the low disk space because --skip-disk-space-check is set.")
+            elif dry_run:
+                logging.warning("[Dry Run] A real run would stop here because of the low disk space.")
+            else:
+                logging.error("Nothing was changed. Free up space, or use --skip-disk-space-check if the estimate "
+                              "is wrong.")
+                sys.exit(1)
 
     if not non_interactive and not ApplicationSetup.confirm("Do you want to confirm the installation?"):
         logging.warning("User canceled the operation.")

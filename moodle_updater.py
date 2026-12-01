@@ -18,6 +18,8 @@ from modules.disk_space import check_disk_space
 from modules.moodle_backup import DEFAULT_CONFIG_PHP_MODE, MoodleBackupManager, is_within, tree_size
 from modules.config_manager import SEPARATOR, ConfigManager
 from modules.moodle_version import MoodleVersionChecker
+from modules.requirements import (branch_version, check_requirements, get_db_server_version, get_php_version,
+                                  parse_environment)
 from modules.service_manager import ServiceManager
 from modules.steps import run_step, run_steps_concurrently
 from modules.system_monitor import SystemMonitor
@@ -235,6 +237,27 @@ def estimate_space_needs(backup_manager, dir_backup, full_backup, git_clone, db_
     return needs
 
 
+def verify_requirements(checker, local_release, remote_release, db=None):
+    """Check PHP, the database server (db: (dbuser, dbpass, dbhost), or None to skip it)
+    and the installed version against the target branch's environment.xml. Returns
+    False only if a requirement is known to be unmet; anything that cannot be
+    determined is skipped with a warning."""
+    target = branch_version(remote_release)
+    if not target:
+        logging.warning("Target Moodle version unknown; server requirements not checked.")
+        return True
+    xml_text = checker.get_remote_file("admin/environment.xml")
+    requirements = parse_environment(xml_text, target) if xml_text is not None else None
+    if requirements is None:
+        logging.warning(f"No requirements for Moodle {target} found in environment.xml; server requirements not checked.")
+        return True
+    logging.info(f"Checking the server against the requirements of Moodle {target}.")
+    if db is None:
+        logging.info("Database server version not checked (only with the DB dump, and not in a dry run).")
+    db_version = get_db_server_version(*db) if db is not None else None
+    return not check_requirements(requirements, target, local_release, get_php_version(), db_version)
+
+
 def read_db_settings(config, configphppath, non_interactive):
     """Return (dbname, dbuser, dbpass, dbhost) from config.php or config.ini,
     asking for the password when needed. Aborts if they are incomplete."""
@@ -417,6 +440,19 @@ def main():
 
             except Exception as e:
                 logging.error(f"Error parsing Moodle versions: local='{local_release}', remote='{remote_release}'. Exception: {e}")
+
+        # The new code goes live before upgrade.php runs its own environment check:
+        # catch a PHP or database server that is too old while nothing has changed.
+        if not verify_requirements(checker, local_release, remote_release,
+                                   (dbuser, dbpass, dbhost) if db_dump and not dry_run else None):
+            if args.skip_requirements_check:
+                logging.warning("Continuing despite unmet requirements because --skip-requirements-check is set.")
+            elif dry_run:
+                logging.warning("[Dry Run] A real run would stop here because of the unmet requirements.")
+            else:
+                logging.error("Nothing was changed. Upgrade PHP or the database server first, or use "
+                              "--skip-requirements-check if the check is wrong.")
+                sys.exit(1)
 
         # None means "do not write a config.php into the new clone".
         configphp, configphp_mode = None, DEFAULT_CONFIG_PHP_MODE

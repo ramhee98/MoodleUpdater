@@ -17,6 +17,11 @@
   - If a filesystem has less free space than that plus a 10% margin, the run stops with exit code 1 and nothing is changed. `--skip-disk-space-check` continues anyway, a dry run only warns.
   - A full backup walks the whole Moodle folder, including `moodledata`, to estimate its size; on very large sites this takes a while.
 
+- **Server Requirements Check**:
+  - With `--git-clone`, the script reads `admin/environment.xml` of the target branch (the file Moodle's own environment check uses) and checks the PHP CLI version, the MariaDB/MySQL server version and the installed Moodle version against the target release's hard requirements (for Moodle 5.2: PHP 8.3, MariaDB 10.11 or MySQL 8.4, upgrading from Moodle 4.4 or newer).
+  - If a requirement is not met, the run stops with exit code 1 before anything is changed, instead of failing in `upgrade.php` after the new code is already live. `--skip-requirements-check` continues anyway, a dry run only warns.
+  - The database server is only checked when the DB dump is enabled (its credentials are needed) and not in a dry run. If `environment.xml` cannot be fetched (like the version check, this works for GitHub and GitLab style raw URLs) or a version cannot be determined, that part is skipped with a warning. PHP extensions and other settings are still checked by Moodle itself.
+
 - **Git Integration**:
   - Clone the configured Moodle repository (for example from GitHub).
   - Checkout specific branches and sync submodules.
@@ -70,6 +75,7 @@
     - `git_manager.py` - Handles all Git-related operations
     - `moodle_backup.py` - Manages backup operations
     - `moodle_version.py` - Version checking and comparison
+    - `requirements.py` - Checks PHP, database and Moodle versions against the target's environment.xml
     - `service_manager.py` - Web server and database service management
     - `steps.py` - Runs update steps (also in parallel) and records failures
     - `system_monitor.py` - System resource monitoring during operations
@@ -201,6 +207,7 @@ python3 moodle_updater.py [options]
 - `--restore-plugins` - Copy third-party plugins present in the directory backup but missing from the new clone (requires --directory-backup and --git-clone enabled)
 - `--restore-plugins-manual` - Prompt y/n for each plugin instead of restoring all of them (default: False) (used only with --restore-plugins; requires interactive mode)
 - `--skip-disk-space-check` - Start even if the disk space check fails (default: False). See Disk Space Check under Features.
+- `--skip-requirements-check` - Update even if the server requirements check fails (default: False). See Server Requirements Check under Features.
 - `--dry-run` - Run in dry run mode without making any changes (default: False). Does not require root. See [Dry Run](#dry-run).
 
 `--restore-submodules` and `--restore-plugins` always restore from the directory backup made in the same run, never from an older backup that happens to be on disk.

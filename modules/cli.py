@@ -48,6 +48,9 @@ def build_parser():
                              "(used only with --restore-plugins)")
     parser.add_argument("--skip-disk-space-check", action="store_true",
                         help="Start even if the estimated backup, dump and clone sizes do not fit on disk (default: False)")
+    parser.add_argument("--skip-requirements-check", action="store_true",
+                        help="Update even if PHP, the database server or the installed Moodle version is older than "
+                             "the target version requires (default: False)")
     parser.add_argument("--dry-run", action="store_true",
                         help="Run in dry run mode, no changes are made and root is not required (default: False)")
     return parser

@@ -40,6 +40,9 @@ FAKE_TOOLS = {
     "php": '''
 script = os.path.basename(sys.argv[1]) if len(sys.argv) > 1 else ""
 args = sys.argv[2:]
+if sys.argv[1:2] == ["-r"]:
+    print(os.environ.get("FAKE_PHP_VERSION", "8.3.6"), end="")
+    sys.exit(0)
 log("php", script, *args)
 if script == "checks.php":
     count = int(state("checks_count") or 0)
@@ -101,6 +104,9 @@ time.sleep(float(os.environ.get("FAKE_MYSQL_SLEEP", "0")))
 if os.environ.get("FAKE_MYSQL_FAIL"):
     print("ERROR 1045: Access denied (password: " + os.environ.get("MYSQL_PWD", "") + ")", file=sys.stderr)
     sys.exit(1)
+if "SELECT VERSION();" in sys.argv:
+    print(os.environ.get("FAKE_DB_VERSION", "10.11.6-MariaDB-0+deb12u1"))
+    sys.exit(0)
 print("db\\t100.00")
 ''',
 }
@@ -228,6 +234,15 @@ class Site:
                    "if os.environ.get('FAKE_DISK_FREE'):\n"
                    "    _free = int(os.environ['FAKE_DISK_FREE'])\n"
                    "    shutil.disk_usage = lambda path: shutil._ntuple_diskusage(_free, 0, _free)\n"
+                   # Serve "<repo>/raw/<branch>/<file>" from FAKE_RAW_DIR/<file>.
+                   "if os.environ.get('FAKE_RAW_DIR'):\n"
+                   "    import requests, types\n"
+                   "    def _get(url, timeout=None):\n"
+                   "        path = os.path.join(os.environ['FAKE_RAW_DIR'], url.split('/raw/', 1)[1].split('/', 1)[1])\n"
+                   "        if not os.path.isfile(path):\n"
+                   "            return types.SimpleNamespace(status_code=404, text='')\n"
+                   "        return types.SimpleNamespace(status_code=200, text=open(path).read())\n"
+                   "    requests.get = _get\n"
                    "sys.argv = ['moodle_updater.py'] + sys.argv[1:]\n"
                    "runpy.run_path('moodle_updater.py', run_name='__main__')\n")
         return subprocess.run([sys.executable, "-c", wrapper, *args], cwd=self.app, env=env,

@@ -46,6 +46,24 @@ class MoodleVersionChecker:
         base = self.repo_url.rstrip('/')
         return base[:-len('.git')] if base.endswith('.git') else base
 
+    def get_remote_file(self, relative_path):
+        """Text of a file in the configured branch, looked up under public/ first
+        (Moodle 5.1+) and then at the root, or None if it cannot be fetched."""
+        for prefix in ("public/", ""):
+            url = f"{self._raw_base_url()}/raw/{self.branch}/{prefix}{relative_path}"
+            try:
+                response = requests.get(url, timeout=10)
+            except requests.RequestException as e:
+                logging.warning(f"Could not fetch {relative_path} from the repository: {e}")
+                return None
+            if response.status_code == 200:
+                return response.text
+            if response.status_code != 404:
+                logging.warning(f"Could not fetch {relative_path} from the repository (HTTP {response.status_code})")
+                return None
+        logging.warning(f"{relative_path} not found in {self.repo_url} branch {self.branch}")
+        return None
+
     def get_remote_version(self):
         """Retrieve Moodle version information from the remote Git repository."""
         # Try new structure first (Moodle 5.1+)

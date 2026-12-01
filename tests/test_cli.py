@@ -9,7 +9,8 @@ def test_all_existing_flags_are_accepted():
         "--moodle-cli-upgrade", "--enable-maintenance-mode", "--force-continue",
         "--restart-webserver", "--restart-database", "--verbose", "--full-backup",
         "--sync-submodules-off", "--restore-submodules", "--restore-plugins",
-        "--restore-plugins-manual", "--skip-disk-space-check", "--dry-run",
+        "--restore-plugins-manual", "--skip-disk-space-check", "--skip-requirements-check",
+        "--dry-run",
     ]
     args = parse_args(flags)
     assert all(vars(args).values())

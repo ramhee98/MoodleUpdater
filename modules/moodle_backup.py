@@ -1,5 +1,6 @@
 import os
 import queue
+import re
 import stat
 import threading
 import time
@@ -34,6 +35,10 @@ def _tree_size(path):
             except OSError:
                 pass
     return total
+
+
+# Timestamp format used in backup folder and dump file names (time.strftime).
+_TIMESTAMP_RE = r"\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2}"
 
 
 def _unique_path(path):
@@ -169,6 +174,62 @@ class MoodleBackupManager:
 
         self.runtime_backup = int(time.time() - start)
         return success
+
+    def prune_old_backups(self, keep, dbname=None):
+        """Delete all but the newest `keep` directory backups and DB dumps.
+
+        Only kinds this run produced are pruned: backups of the type made in this run
+        (full and partial are counted separately) and dumps of dbname if this run
+        dumped it, so the newest copy kept is always the one from this run. Only
+        names this tool writes are considered; symlinks are never followed or
+        removed. Returns the list of removed (or, in dry-run, removable) paths."""
+        removed = []
+        if keep < 1:
+            return removed
+        if self.backup_folder:
+            backup_type = "full" if "_bak_full_" in os.path.basename(self.backup_folder) else "partial"
+            pattern = re.compile(rf"^{re.escape(self.moodle)}_bak_{backup_type}_({_TIMESTAMP_RE})$")
+            removed += self._prune(self.folder_backup_path, pattern, keep, os.path.isdir, self.backup_folder)
+        if self.dump_file and dbname:
+            pattern = re.compile(rf"^{re.escape(dbname)}_({_TIMESTAMP_RE})(?:-(\d+))?\.sql$")
+            removed += self._prune(os.path.dirname(self.dump_file), pattern, keep, os.path.isfile, self.dump_file)
+        return removed
+
+    def _prune(self, directory, pattern, keep, is_kind, current):
+        """Remove the entries of directory matching pattern, except the newest `keep`
+        (ordered by the timestamp and counter in their name)."""
+        try:
+            names = os.listdir(directory)
+        except OSError as e:
+            logging.warning(f"Could not list {directory} to remove old backups: {e}")
+            return []
+        candidates = []
+        for name in names:
+            match = pattern.match(name)
+            path = os.path.join(directory, name)
+            if match and not os.path.islink(path) and is_kind(path):
+                counter = int(match.group(2)) if match.re.groups > 1 and match.group(2) else 0
+                candidates.append(((match.group(1), counter), path))
+        candidates.sort(reverse=True)
+        # In a dry run this run's copy was never written but would be the newest one.
+        if self.dry_run and current not in (path for _, path in candidates):
+            keep -= 1
+        removed = []
+        for _, path in candidates[keep:]:
+            if self.dry_run:
+                logging.info(f"[Dry Run] Would remove old backup {path}")
+                removed.append(path)
+                continue
+            try:
+                if os.path.isdir(path):
+                    shutil.rmtree(path)
+                else:
+                    os.remove(path)
+                logging.info(f"Removed old backup {path}")
+                removed.append(path)
+            except OSError as e:
+                logging.warning(f"Could not remove old backup {path}: {e}")
+        return removed
 
     def _own_output_excludes(self, source_path):
         """rsync excludes for this tool's own backups, dumps and lock file when they

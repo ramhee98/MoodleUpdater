@@ -197,6 +197,23 @@ def confirm_webserver_start(failed_steps, non_interactive, confirm=None, timeout
     return True
 
 
+def read_keep_backups(config):
+    """Number of directory backups and DB dumps to keep (0: keep all). Aborts on
+    anything but a non-negative integer, so a typo never deletes backups."""
+    value = config.get('settings', 'keep_backups', fallback='').strip()
+    if not value:
+        return 0
+    try:
+        keep = int(value)
+    except ValueError:
+        keep = -1
+    if keep < 0:
+        logging.error(f"Invalid value for [settings] keep_backups: {value!r}. Use a whole number "
+                      "(0 or empty keeps all backups).")
+        sys.exit(1)
+    return keep
+
+
 def read_db_settings(config, configphppath, non_interactive):
     """Return (dbname, dbuser, dbpass, dbhost) from config.php or config.ini,
     asking for the password when needed. Aborts if they are incomplete."""
@@ -255,6 +272,7 @@ def main():
     configphppath = setup.configphppath
     chown_user = config.get('settings', 'chown_user', fallback="www-data")
     chown_group = config.get('settings', 'chown_group', fallback="www-data")
+    keep_backups = read_keep_backups(config)
 
     # Get user confirmation for operations
     # alternatively to the confirm action, command line arguments can be used
@@ -553,6 +571,13 @@ def main():
             failed_steps.append("Starting the webserver")
         if backup_manager.live_tree_missing:
             logging.critical(f"{full_path} is missing; see the CRITICAL message above for how to restore the previous code.")
+
+    if keep_backups and (backup_manager.backup_folder or backup_manager.dump_file):
+        if failed_steps:
+            logging.info("Not removing old backups because the run had errors.")
+        else:
+            logging.info(f"Keeping the newest {keep_backups} backup(s) of each kind, removing older ones.")
+            backup_manager.prune_old_backups(keep_backups, dbname if db_dump else None)
 
     runtime = int(time.time() - start_time)  # Convert to integer seconds
     log_run_summary(backup_manager, runtime, lanes_runtime if multithreading else None)

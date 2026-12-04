@@ -20,6 +20,7 @@ from modules.config_manager import SEPARATOR, ConfigManager
 from modules.moodle_version import MoodleVersionChecker
 from modules.requirements import (branch_version, check_requirements, get_db_server_version, get_php_version,
                                   parse_environment)
+from modules.db_tuning import ImportTuning
 from modules.rollback import (Rollback, code_root_of_backup, describe_record, eligible_records, select_record,
                               validate_code_backup, validate_dump)
 from modules.run_records import write_run_record
@@ -394,6 +395,9 @@ def run_rollback(args, setup, pwd):
             dbpass = ensure_db_connection(dbname, dbuser, dbpass, non_interactive, dbhost)
         db = (dbname, dbuser, dbpass, dbhost)
     safety_dump = bool(db) and not args.rollback_no_safety_dump
+    tuning = None
+    if db and ConfigManager.get_bool(config, 'settings', 'rollback_tune_db', fallback=False):
+        tuning = ImportTuning(db[3], config.get('settings', 'rollback_tune_db_user', fallback='').strip(), dry_run)
 
     backup_manager = MoodleBackupManager(
         path=path, moodle=moodle, folder_backup_path=folder_backup_path, dry_run=dry_run,
@@ -429,6 +433,9 @@ def run_rollback(args, setup, pwd):
     if db:
         logging.info(f"  - replace ALL data in database '{db[0]}' with {dump_file}")
         logging.info("    (everything written since that dump is lost: grades, submissions, logins)")
+    if tuning:
+        logging.info("  - temporarily tune the database server for the import (rollback_tune_db); this affects "
+                     "the whole server, not only this database, and is put back afterwards")
     logging.info(SEPARATOR)
     if not non_interactive:
         expected = db[0] if db else moodle
@@ -456,6 +463,7 @@ def run_rollback(args, setup, pwd):
     service_manager = ServiceManager(dry_run)
     failed_steps = []
     webserver_stopped = False
+    tuning_restored = True
     try:
         if service_manager.restart_webserver("stop"):
             webserver_stopped = True
@@ -463,8 +471,15 @@ def run_rollback(args, setup, pwd):
             failed_steps.append("Stopping the webserver")
         if not failed_steps and code_root and not rollback.restore_code(code_root):
             failed_steps.append("Restoring the code")
-        if not failed_steps and db and not rollback.restore_database(dump_file):
-            failed_steps.append("Restoring the database")
+        if not failed_steps and db:
+            if tuning:
+                tuning.apply()
+            try:
+                if not rollback.restore_database(dump_file):
+                    failed_steps.append("Restoring the database")
+            finally:
+                # Recorded after the restore steps: a restored database still gets its caches purged.
+                tuning_restored = not tuning or tuning.restore()
         if not failed_steps:
             if not run_step("Purging caches", backup_manager.purge_caches):
                 logging.warning("Purge the caches manually: php admin/cli/purge_caches.php")
@@ -477,6 +492,8 @@ def run_rollback(args, setup, pwd):
                              "left stopped.")
         elif not service_manager.restart_webserver("start"):
             failed_steps.append("Starting the webserver")
+        if not tuning_restored:
+            failed_steps.append("Restoring the database server settings")
 
     logging.info(SEPARATOR)
     logging.info(f"Rollback finished in {int(time.time() - start_time)} seconds.")

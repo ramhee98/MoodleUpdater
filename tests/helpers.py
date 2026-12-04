@@ -112,6 +112,22 @@ if os.environ.get("FAKE_MYSQL_FAIL"):
 if "SELECT VERSION();" in sys.argv:
     print(os.environ.get("FAKE_DB_VERSION", "10.11.6-MariaDB-0+deb12u1"))
     sys.exit(0)
+sql = sys.argv[sys.argv.index("-e") + 1] if "-e" in sys.argv else ""
+if sql.startswith("SELECT @@GLOBAL."):
+    log("mariadb-globals", sys.argv[sys.argv.index("-u") + 1] if "-u" in sys.argv else "",
+        os.environ.get("MYSQL_PWD", ""))
+    if rc("FAKE_GLOBALS_RC"):
+        print("ERROR 1045 (28000): Access denied for user 'root'@'localhost'", file=sys.stderr)
+        sys.exit(1)
+    print(os.environ.get("FAKE_DB_GLOBALS", "1\t1\t16777216\t30\t60"))
+    sys.exit(0)
+if sql.startswith("SET GLOBAL "):
+    log("mariadb-set", sql)
+    failing = os.environ.get("FAKE_SET_GLOBAL_FAIL")
+    if failing and failing in sql:
+        print("ERROR 1227 (42000): Access denied; you need the SUPER privilege", file=sys.stderr)
+        sys.exit(1)
+    sys.exit(0)
 if "-e" in sys.argv and "table_type" in sys.argv[sys.argv.index("-e") + 1]:
     tables = state("db_tables")
     if tables != "none":

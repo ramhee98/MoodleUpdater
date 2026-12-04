@@ -268,7 +268,8 @@ class Rollback:
         start = time.time()
         try:
             with open(dump) as source:
-                result = self._mysql('--max_allowed_packet=100M', dbname, stdin=source)
+                # The client buffer only grows as needed; the server's own limit still applies.
+                result = self._mysql('--max_allowed_packet=1G', dbname, stdin=source)
         except OSError as e:
             logging.error(f"Could not read {dump}: {e}")
             return False

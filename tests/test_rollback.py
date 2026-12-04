@@ -274,3 +274,119 @@ def test_rollback_from_full_backup(tmp_path):
     assert result.returncode == 0, _out(result)
     assert site.live_version() == OLD_VERSION
     assert os.path.isfile(os.path.join(site.live, "config.php"))
+
+
+# --- database server tuning (rollback_tune_db) -----------------------------------------
+
+def _tuned(site, **config):
+    site.write_config(allow_rollback="True", rollback_tune_db="True", **config)
+    return site
+
+
+def test_tuning_is_off_by_default(updated_site):
+    result = updated_site.run(*ROLLBACK)
+    assert result.returncode == 0, _out(result)
+    assert updated_site.calls("mariadb-globals") == [] and updated_site.calls("mariadb-set") == []
+
+
+def test_tuning_wraps_only_the_import_and_is_put_back(updated_site):
+    site = _tuned(updated_site)
+    result = site.run(*ROLLBACK)
+    out = _out(result)
+    assert result.returncode == 0, out
+    assert site.live_version() == OLD_VERSION
+    sets = [c[1] for c in site.calls("mariadb-set")]
+    assert sets == [
+        "SET GLOBAL innodb_flush_log_at_trx_commit = 2;", "SET GLOBAL sync_binlog = 0;",
+        f"SET GLOBAL max_allowed_packet = {1024 ** 3};", "SET GLOBAL net_read_timeout = 600;",
+        "SET GLOBAL net_write_timeout = 600;",
+        "SET GLOBAL innodb_flush_log_at_trx_commit = 1;", "SET GLOBAL sync_binlog = 1;",
+        "SET GLOBAL max_allowed_packet = 16777216;", "SET GLOBAL net_read_timeout = 30;",
+        "SET GLOBAL net_write_timeout = 60;",
+    ]
+    # Tuned after the safety dump and the drop's table listing, put back right after the import.
+    names = [c[0] for c in site.calls()]
+    first_set = names.index("mariadb-set")
+    last_set = len(names) - 1 - names[::-1].index("mariadb-set")
+    assert names.index("mariadb-dump") < first_set < names.index("mariadb-drop")
+    assert names.index("mariadb-import") < last_set < names.index("php")
+    # As local root through the socket: no user, and never the Moodle user's password.
+    assert site.calls("mariadb-globals") == [["mariadb-globals", "", ""]]
+    # The manual undo is logged before anything changes.
+    assert "To undo by hand: SET GLOBAL innodb_flush_log_at_trx_commit = 1;" in out
+    assert "Database server settings restored." in out
+    assert "temporarily tune the database server" in out
+
+
+def test_tuning_user_from_config(updated_site):
+    site = _tuned(updated_site, rollback_tune_db_user="dbadmin")
+    result = site.run(*ROLLBACK)
+    assert result.returncode == 0, _out(result)
+    assert site.calls("mariadb-globals") == [["mariadb-globals", "dbadmin", ""]]
+
+
+def test_settings_already_suitable_are_left_alone(updated_site):
+    site = _tuned(updated_site)
+    result = site.run(*ROLLBACK, FAKE_DB_GLOBALS=f"2\t0\t{2 * 1024 ** 3}\t600\t28800")
+    assert result.returncode == 0, _out(result)
+    assert site.calls("mariadb-set") == []
+    assert "already suitable" in _out(result)
+
+
+def test_no_admin_rights_imports_untuned(updated_site):
+    site = _tuned(updated_site)
+    result = site.run(*ROLLBACK, FAKE_GLOBALS_RC=1)
+    out = _out(result)
+    assert result.returncode == 0, out
+    assert site.live_version() == OLD_VERSION and site.calls("mariadb-import")
+    assert site.calls("mariadb-set") == []
+    assert "loaded without tuning" in out
+
+
+def test_one_refused_setting_is_skipped(updated_site):
+    site = _tuned(updated_site)
+    result = site.run(*ROLLBACK, FAKE_SET_GLOBAL_FAIL="sync_binlog")
+    out = _out(result)
+    assert result.returncode == 0, out
+    assert "Could not set sync_binlog" in out
+    # Only what was changed is put back.
+    restores = [c[1] for c in site.calls("mariadb-set")][5:]
+    assert "SET GLOBAL sync_binlog = 1;" not in restores
+    assert "SET GLOBAL innodb_flush_log_at_trx_commit = 1;" in restores
+
+
+def test_settings_are_put_back_after_a_failed_import(updated_site):
+    site = _tuned(updated_site)
+    result = site.run(*ROLLBACK, FAKE_IMPORT_RC=1)
+    assert result.returncode == 1
+    sets = [c[1] for c in site.calls("mariadb-set")]
+    assert sets[-1] == "SET GLOBAL net_write_timeout = 60;" and len(sets) == 10
+    assert [c[1] for c in site.calls("systemctl")] == ["stop"]
+
+
+def test_failed_put_back_is_reported_but_rollback_completes(updated_site):
+    site = _tuned(updated_site)
+    result = site.run(*ROLLBACK, FAKE_SET_GLOBAL_FAIL="sync_binlog = 1;")
+    out = _out(result)
+    assert result.returncode == 1
+    assert site.live_version() == OLD_VERSION
+    assert "Restore it by hand (or restart the database server): SET GLOBAL sync_binlog = 1;" in out
+    assert "FAILED STEPS: Restoring the database server settings" in out
+    # The restored database still gets its caches purged and the site comes back.
+    assert ["php", "purge_caches.php"] in site.calls("php")
+    assert [c[1] for c in site.calls("systemctl")] == ["stop", "start"]
+
+
+def test_tuning_dry_run_touches_nothing(updated_site):
+    site = _tuned(updated_site)
+    result = site.run(*ROLLBACK, "--dry-run")
+    assert result.returncode == 0, _out(result)
+    assert site.calls("mariadb-globals") == [] and site.calls("mariadb-set") == []
+    assert "[Dry Run] Would temporarily set innodb_flush_log_at_trx_commit" in _out(result)
+
+
+def test_code_only_rollback_never_tunes(updated_site):
+    site = _tuned(updated_site)
+    result = site.run(*ROLLBACK, "--rollback-code-only")
+    assert result.returncode == 0, _out(result)
+    assert site.calls("mariadb-globals") == []

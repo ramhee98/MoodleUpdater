@@ -254,6 +254,10 @@ class Site:
             entries = [json.loads(line) for line in f if line.strip()]
         return [e for e in entries if tool is None or e[0] == tool]
 
+    def backup_dirs(self):
+        """Directory backups in the backup folder (which also holds run records)."""
+        return sorted(n for n in os.listdir(self.backups) if "_bak_" in n)
+
     def live_version(self):
         with open(os.path.join(self.live, "version.php")) as f:
             content = f.read()

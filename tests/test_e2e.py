@@ -32,7 +32,7 @@ def test_happy_path(site):
     assert site.live_version() == NEW_VERSION
     assert site.leftovers() == []
     # Backup and dump exist and are private.
-    (backup,) = os.listdir(site.backups)
+    (backup,) = site.backup_dirs()
     assert _mode(os.path.join(site.backups, backup)) == 0o700
     (dump,) = os.listdir(site.dumps)
     assert _mode(os.path.join(site.dumps, dump)) == 0o600
@@ -295,7 +295,7 @@ def test_full_backup_excludes_old_dumps_without_db_dump(site):
     site.write_config(db_dump_path=dumps_in_path)
     result = site.run("--non-interactive", "--directory-backup", "--full-backup")
     assert result.returncode == 0, _out(result)
-    (backup,) = os.listdir(site.backups)
+    (backup,) = site.backup_dirs()
     assert not os.path.exists(os.path.join(site.backups, backup, "dumps", "moodle_old.sql"))
     assert os.path.isfile(os.path.join(site.backups, backup, "moodle", "config.php"))
 

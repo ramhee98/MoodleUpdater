@@ -133,7 +133,7 @@ def test_e2e_successful_run_keeps_only_the_newest(tmp_path):
     _seed_old_backups(site)
     result = site.run(*ALL_STEPS)
     assert result.returncode == 0, result.stdout + result.stderr
-    (backup,) = os.listdir(site.backups)
+    (backup,) = site.backup_dirs()
     assert backup != "moodle_bak_partial_2020-01-01-00-00-00"
     (dump,) = os.listdir(site.dumps)
     assert dump != "moodle_2020-01-01-00-00-00.sql"
@@ -145,7 +145,7 @@ def test_e2e_failed_run_deletes_nothing(tmp_path):
     _seed_old_backups(site)
     result = site.run(*ALL_STEPS, FAKE_UPGRADE_RC=1)
     assert result.returncode == 1
-    assert "moodle_bak_partial_2020-01-01-00-00-00" in os.listdir(site.backups)
-    assert len(os.listdir(site.backups)) == 2
+    assert "moodle_bak_partial_2020-01-01-00-00-00" in site.backup_dirs()
+    assert len(site.backup_dirs()) == 2
     assert "moodle_2020-01-01-00-00-00.sql" in os.listdir(site.dumps)
     assert "Not removing old backups" in result.stdout + result.stderr

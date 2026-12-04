@@ -12,6 +12,7 @@ from modules.config_manager import SEPARATOR
 from modules.db_tools import sanitize_db_output, db_host_args, resolve_db_tool
 from modules.git_manager import git_environment, git_stdin
 from modules.moodle_version import MoodleVersionChecker
+from modules.run_records import load_run_records, record_points_to_something
 from modules.system_monitor import SystemMonitor
 
 # Default mode for config.php when the original's mode is unknown: owner rw, group r.
@@ -222,6 +223,28 @@ class MoodleBackupManager:
         if self.dump_file and dbname:
             pattern = re.compile(rf"^{re.escape(dbname)}_({_TIMESTAMP_RE})(?:-(\d+))?\.sql$")
             removed += self._prune(os.path.dirname(self.dump_file), pattern, keep, os.path.isfile, self.dump_file)
+        if removed:
+            removed += self._prune_orphan_records(removed)
+        return removed
+
+    def _prune_orphan_records(self, gone):
+        """Remove run records whose backup and dump are both gone (gone: paths just
+        removed, which in a dry run still exist)."""
+        removed = []
+        for record in load_run_records(self.folder_backup_path, self.moodle):
+            if record_points_to_something(record, gone):
+                continue
+            path = record["record_path"]
+            if self.dry_run:
+                logging.info(f"[Dry Run] Would remove run record {path}")
+                removed.append(path)
+                continue
+            try:
+                os.remove(path)
+                logging.info(f"Removed run record {path}")
+                removed.append(path)
+            except OSError as e:
+                logging.warning(f"Could not remove run record {path}: {e}")
         return removed
 
     def _prune(self, directory, pattern, keep, is_kind, current):
@@ -265,7 +288,8 @@ class MoodleBackupManager:
         live inside the backup source, so a full backup never copies earlier
         backups or the dump that is being written in parallel."""
         excludes = []
-        outputs = [(self.folder_backup_path, [f"{self.moodle}_bak_*", f".moodle_updater_{self.moodle}.lock"])]
+        outputs = [(self.folder_backup_path, [f"{self.moodle}_bak_*", f"{self.moodle}_run_*.json",
+                                               f".moodle_updater_{self.moodle}.lock"])]
         if self.db_dump_path:
             outputs.append((self.db_dump_path, ["*.sql"]))
         for location, patterns in outputs:

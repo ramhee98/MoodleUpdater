@@ -20,6 +20,7 @@ from modules.config_manager import SEPARATOR, ConfigManager
 from modules.moodle_version import MoodleVersionChecker
 from modules.requirements import (branch_version, check_requirements, get_db_server_version, get_php_version,
                                   parse_environment)
+from modules.run_records import write_run_record
 from modules.service_manager import ServiceManager
 from modules.steps import run_step, run_steps_concurrently
 from modules.system_monitor import SystemMonitor
@@ -549,7 +550,9 @@ def main():
         sys.exit(1)
     # Start operations
     start_time = time.time()
+    run_timestamp = time.strftime('%Y-%m-%d-%H-%M-%S')
     logging.info(f"Started at {time.strftime('%Y-%m-%d %H:%M:%S')}")
+    version_before = MoodleVersionChecker(full_path, None, None).get_local_version()
 
     service_manager = ServiceManager(dry_run)  # Create an instance
 
@@ -646,6 +649,21 @@ def main():
             failed_steps.append("Starting the webserver")
         if backup_manager.live_tree_missing:
             logging.critical(f"{full_path} is missing; see the CRITICAL message above for how to restore the previous code.")
+
+    # Ties this run's backup and dump together for a later --rollback.
+    if not dry_run and (backup_manager.backup_folder or backup_manager.dump_file):
+        write_run_record(
+            folder_backup_path, moodle, run_timestamp,
+            moodle_path=os.path.realpath(full_path),
+            backup_folder=os.path.abspath(backup_manager.backup_folder) if backup_manager.backup_folder else None,
+            backup_type=("full" if full_backup else "partial") if backup_manager.backup_folder else None,
+            dump_file=os.path.abspath(backup_manager.dump_file) if backup_manager.dump_file else None,
+            dbname=dbname if db_dump else None,
+            release_before=version_before[0], version_before=version_before[1],
+            release_after=MoodleVersionChecker(full_path, None, None).get_local_version()[0],
+            repo=repo if git_clone else None, branch=branch if git_clone else None,
+            succeeded=not failed_steps,
+        )
 
     if keep_backups and (backup_manager.backup_folder or backup_manager.dump_file):
         if failed_steps:

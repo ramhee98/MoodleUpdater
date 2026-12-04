@@ -16,12 +16,15 @@ def running_as_root():
 class ApplicationSetup:
     """Handles configuration loading, logging setup, and initial checks."""
 
-    def __init__(self, pwd, config_path, config_template_path, non_interactive=False, dry_run=False):
+    def __init__(self, pwd, config_path, config_template_path, non_interactive=False, dry_run=False,
+                 self_update=True):
         self.pwd = pwd
         self.config_path = config_path
         self.config_template_path = config_template_path
         self.non_interactive = non_interactive
         self.cli_dry_run = dry_run
+        # False skips self-update entirely (a rollback must not pull new code)
+        self.self_update = self_update
 
         # Ensure config file exists before doing anything else, including setting up
         # file logging (which would create the log file first)
@@ -75,7 +78,9 @@ class ApplicationSetup:
 
     def handle_auto_update(self):
         """Checks if auto-update is enabled and runs it if necessary."""
-        if self.dry_run:
+        if not self.self_update:
+            logging.info("Skipping self-update during rollback.")
+        elif self.dry_run:
             logging.info("[Dry Run] Skipping self-update (it would pull and run new code).")
         elif ConfigManager.get_bool(self.config, 'settings', 'auto_update_script'):
             GitManager.self_update(self.pwd, self.config_path, self.config_template_path, self.non_interactive)

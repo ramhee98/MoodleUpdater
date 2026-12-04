@@ -302,11 +302,12 @@ class MoodleBackupManager:
                 excludes += ['--exclude', prefix + pattern]
         return excludes
 
-    def db_dump(self, dbname, dbuser, dbpass, verbose, db_dump_path, dbhost=None):
-        """Perform database dump using mysqldump with progress monitoring. Returns True on success."""
+    def db_dump(self, dbname, dbuser, dbpass, verbose, db_dump_path, dbhost=None, label=None):
+        """Perform database dump using mysqldump with progress monitoring. Returns True on success.
+        label is appended to the file name (keep_backups never prunes labelled dumps)."""
         start = time.time()
 
-        timestamp = time.strftime('%Y-%m-%d-%H-%M-%S')
+        timestamp = time.strftime('%Y-%m-%d-%H-%M-%S') + (f"_{label}" if label else "")
         dump_file = os.path.join(db_dump_path, f"{dbname}_{timestamp}.sql")
         # Written under a hidden temporary name and renamed once complete, so a
         # failed dump can neither look like a backup nor clobber an existing one.
@@ -990,6 +991,24 @@ class MoodleBackupManager:
             state['errors'].append(line)
         else:
             logging.info(line)
+
+    def purge_caches(self):
+        """Run admin/cli/purge_caches.php. Returns True on success."""
+        command = self._php_command("admin/cli/purge_caches.php")
+        if self.dry_run:
+            logging.info(f"[Dry Run] Would run: {' '.join(command)}")
+            return True
+        try:
+            result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        except OSError as e:
+            logging.error(f"Could not purge the caches: {e}")
+            return False
+        if result.returncode != 0:
+            logging.error(f"purge_caches.php failed (exit code {result.returncode}): "
+                          f"{(result.stderr or result.stdout).strip()}")
+            return False
+        logging.info("Caches purged.")
+        return True
 
     def moodle_maintenance_mode(self, enable: bool):
         """Enable or disable Moodle maintenance mode. Returns True on success."""

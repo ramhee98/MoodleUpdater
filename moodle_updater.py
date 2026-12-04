@@ -20,6 +20,8 @@ from modules.config_manager import SEPARATOR, ConfigManager
 from modules.moodle_version import MoodleVersionChecker
 from modules.requirements import (branch_version, check_requirements, get_db_server_version, get_php_version,
                                   parse_environment)
+from modules.rollback import (Rollback, code_root_of_backup, describe_record, eligible_records, select_record,
+                              validate_code_backup, validate_dump)
 from modules.run_records import write_run_record
 from modules.service_manager import ServiceManager
 from modules.steps import run_step, run_steps_concurrently
@@ -202,6 +204,20 @@ def confirm_webserver_start(failed_steps, non_interactive, confirm=None, timeout
     return True
 
 
+def resolve_output_paths(config, pwd):
+    """(folder_backup_path with a trailing slash, db_dump_path); "pwd" or empty
+    means the MoodleUpdater directory."""
+    folder_backup_path = config.get('settings', 'folder_backup_path', fallback='pwd')
+    if folder_backup_path in ["pwd", ""]:
+        folder_backup_path = pwd
+    if not folder_backup_path.endswith("/"):
+        folder_backup_path = os.path.join(folder_backup_path, '')
+    db_dump_path = config.get('settings', 'db_dump_path', fallback='pwd')
+    if db_dump_path in ["pwd", ""]:
+        db_dump_path = pwd
+    return folder_backup_path, db_dump_path
+
+
 def read_keep_backups(config):
     """Number of directory backups and DB dumps to keep (0: keep all). Aborts on
     anything but a non-negative integer, so a typo never deletes backups."""
@@ -293,6 +309,192 @@ def read_db_settings(config, configphppath, non_interactive):
     return dbname, dbuser, dbpass, dbhost
 
 
+def choose_rollback_record(records, args, non_interactive):
+    """The run record to restore: --rollback-run, or a choice from the list. Aborts
+    if there is none or the choice is unclear."""
+    if args.rollback_run:
+        record = select_record(records, args.rollback_run)
+        if record is None:
+            logging.error(f"No restorable run {args.rollback_run!r} found. Available: "
+                          f"{', '.join(r['timestamp'] for r in records) or 'none'}")
+            sys.exit(1)
+        return record
+    if non_interactive:
+        logging.error("--rollback --non-interactive needs --rollback-run <timestamp|latest>.")
+        sys.exit(1)
+    print("Available runs to roll back to:")
+    for number, record in enumerate(records, 1):
+        print(f"  {number}) {describe_record(record)}")
+    try:
+        answer = input("Choose a run [1]: ").strip() or "1"
+    except EOFError:
+        answer = ""
+    if not answer.isdigit() or not 1 <= int(answer) <= len(records):
+        logging.error(f"Invalid choice {answer!r}. Nothing was changed.")
+        sys.exit(1)
+    return records[int(answer) - 1]
+
+
+def run_rollback(args, setup, pwd):
+    """Restore an earlier run's code and/or database. Returns the exit code."""
+    config = setup.config
+    if not ConfigManager.get_bool(config, 'settings', 'allow_rollback', fallback=False):
+        logging.error("Rollback is disabled. Set allow_rollback = True in config.ini to use --rollback.")
+        return 1
+
+    non_interactive, dry_run = args.non_interactive, setup.dry_run
+    moodle, path, full_path = setup.moodle, setup.path, setup.full_path
+    folder_backup_path, db_dump_path = resolve_output_paths(config, pwd)
+    logging.info(SEPARATOR)
+    logging.info("ROLLBACK")
+
+    # What to restore: explicit files, or a recorded run.
+    if args.rollback_backup or args.rollback_dump:
+        record = None
+        backup_folder = os.path.abspath(args.rollback_backup) if args.rollback_backup else None
+        dump_file = os.path.abspath(args.rollback_dump) if args.rollback_dump else None
+    else:
+        restore_code_wanted, restore_db_wanted = not args.rollback_db_only, not args.rollback_code_only
+        records = eligible_records(folder_backup_path, moodle, full_path, restore_code_wanted, restore_db_wanted)
+        if not records:
+            logging.error(f"No run with a {'backup and dump' if restore_code_wanted and restore_db_wanted else 'backup' if restore_code_wanted else 'dump'} "
+                          f"of {full_path} found in {folder_backup_path}. Backups made before run records existed "
+                          "can be restored with --rollback-backup <dir> and/or --rollback-dump <file>.")
+            return 1
+        record = choose_rollback_record(records, args, non_interactive)
+        backup_folder = record.get("backup_folder") if restore_code_wanted else None
+        dump_file = record.get("dump_file") if restore_db_wanted else None
+    if bool(backup_folder) != bool(dump_file):
+        logging.warning("Only the " + ("code" if backup_folder else "database") + " is restored. Code and database "
+                        "of different versions usually do not work together.")
+
+    # Check everything before anything changes.
+    code_root = None
+    if backup_folder:
+        code_root = code_root_of_backup(backup_folder, moodle, record.get("backup_type") if record else None)
+        problem = validate_code_backup(code_root)
+        if problem:
+            logging.error(f"Refusing to restore the code: {problem}.")
+            return 1
+    db = None
+    if dump_file:
+        configphp = os.path.join(full_path, 'config.php')
+        if not os.path.isfile(configphp) and code_root:
+            configphp = os.path.join(code_root, 'config.php')
+        dbname, dbuser, dbpass, dbhost = read_db_settings(config, configphp, non_interactive)
+        if record and record.get("dbname") and record["dbname"] != dbname:
+            logging.error(f"The run's dump is of database '{record['dbname']}', but the configured database is "
+                          f"'{dbname}'. Refusing to restore.")
+            return 1
+        problem = validate_dump(dump_file, dbname)
+        if problem:
+            logging.error(f"Refusing to restore the database: {problem}.")
+            return 1
+        if not dry_run:
+            dbpass = ensure_db_connection(dbname, dbuser, dbpass, non_interactive, dbhost)
+        db = (dbname, dbuser, dbpass, dbhost)
+    safety_dump = bool(db) and not args.rollback_no_safety_dump
+
+    backup_manager = MoodleBackupManager(
+        path=path, moodle=moodle, folder_backup_path=folder_backup_path, dry_run=dry_run,
+        non_interactive=non_interactive, php_cli_user=config.get('settings', 'php_cli_user', fallback='').strip(),
+        db_dump_path=db_dump_path)
+
+    needs = []
+    if code_root:
+        needs.append(("restored code", path, tree_size(code_root)))
+    if safety_dump and not dry_run:
+        size_mb = SystemMonitor().get_database_size_mb(*db)
+        if size_mb is not None:
+            needs.append(("safety dump", db_dump_path, int(size_mb * 1024 * 1024)))
+    if not check_disk_space(needs):
+        if args.skip_disk_space_check:
+            logging.warning("Continuing despite the low disk space because --skip-disk-space-check is set.")
+        elif dry_run:
+            logging.warning("[Dry Run] A real run would stop here because of the low disk space.")
+        else:
+            logging.error("Nothing was changed. Free up space, or use --skip-disk-space-check if the estimate is wrong.")
+            return 1
+
+    # Say exactly what will happen and get an explicit confirmation.
+    logging.info(SEPARATOR)
+    logging.info("The rollback will:")
+    if record:
+        logging.info(f"  - restore the run {describe_record(record)}")
+    if safety_dump:
+        logging.info(f"  - first save a safety dump of database '{db[0]}' in {db_dump_path}")
+    logging.info("  - stop the webserver during the restore")
+    if code_root:
+        logging.info(f"  - replace the code in {full_path} with {code_root} (the current code is kept next to it)")
+    if db:
+        logging.info(f"  - replace ALL data in database '{db[0]}' with {dump_file}")
+        logging.info("    (everything written since that dump is lost: grades, submissions, logins)")
+    logging.info(SEPARATOR)
+    if not non_interactive:
+        expected = db[0] if db else moodle
+        what = "database" if db else "Moodle folder"
+        try:
+            answer = input(f"Type the {what} name to confirm ({expected}): ").strip()
+        except EOFError:
+            answer = ""
+        if answer != expected:
+            logging.warning("Confirmation did not match. Rollback canceled; nothing was changed.")
+            return 1
+
+    if dry_run:
+        logging.info("[Dry Run] Not taking the instance lock.")
+    else:
+        _instance_lock = acquire_instance_lock(full_path)  # noqa: F841 (held until exit)
+
+    start_time = time.time()
+    rollback = Rollback(path, moodle, dry_run, db)
+    if safety_dump:
+        if not backup_manager.db_dump(*db[:3], False, db_dump_path, db[3], label="before_rollback"):
+            logging.error("The safety dump failed. Nothing was changed.")
+            return 1
+
+    service_manager = ServiceManager(dry_run)
+    failed_steps = []
+    webserver_stopped = False
+    try:
+        if service_manager.restart_webserver("stop"):
+            webserver_stopped = True
+        else:
+            failed_steps.append("Stopping the webserver")
+        if not failed_steps and code_root and not rollback.restore_code(code_root):
+            failed_steps.append("Restoring the code")
+        if not failed_steps and db and not rollback.restore_database(dump_file):
+            failed_steps.append("Restoring the database")
+        if not failed_steps:
+            if not run_step("Purging caches", backup_manager.purge_caches):
+                logging.warning("Purge the caches manually: php admin/cli/purge_caches.php")
+            backup_manager._check_has_errors("after rollback")
+    finally:
+        # A half-restored database must not be served; everything else is safe to start.
+        keep_stopped = webserver_stopped and rollback.db_touched and "Restoring the database" in failed_steps
+        if keep_stopped:
+            logging.critical("The database restore failed after the old tables were dropped. The webserver was "
+                             "left stopped.")
+        elif not service_manager.restart_webserver("start"):
+            failed_steps.append("Starting the webserver")
+
+    logging.info(SEPARATOR)
+    logging.info(f"Rollback finished in {int(time.time() - start_time)} seconds.")
+    if rollback.aside_path:
+        logging.info(f"The replaced code is kept at {rollback.aside_path}. Undo with: "
+                     f"mv '{full_path}' '{full_path}.broken' && mv '{rollback.aside_path}' '{full_path}'")
+    if backup_manager.dump_file:
+        logging.info(f"The database before the rollback is saved in {backup_manager.dump_file}. Undo with: "
+                     f"mariadb -u {db[1]} -p {db[0]} < '{backup_manager.dump_file}'")
+    elif rollback.db_touched:
+        logging.warning("No safety dump was made (--rollback-no-safety-dump).")
+    if failed_steps:
+        logging.error(f"FAILED STEPS: {', '.join(failed_steps)}")
+    if dry_run:
+        logging.info("[Dry Run] was enabled! Nothing was changed.")
+    return 1 if failed_steps else 0
+
+
 def main():
     # Parse arguments before anything else so --help works without config,
     # prompts or root, and --dry-run is known before the root check.
@@ -307,7 +509,12 @@ def main():
         config_template_path=os.path.join(pwd, 'config_template.ini'),
         non_interactive=non_interactive,
         dry_run=args.dry_run,
+        # A rollback must never pull and run new code first.
+        self_update=not args.rollback,
     )
+
+    if args.rollback:
+        sys.exit(run_rollback(args, setup, pwd))
 
     config = setup.config
     dry_run = setup.dry_run
@@ -348,14 +555,7 @@ def main():
             configphppath = os.path.join(full_path, 'config.php')
             logging.info(f"Using Moodle directory {full_path}")
 
-    folder_backup_path = config.get('settings', 'folder_backup_path', fallback='pwd')
-    if folder_backup_path in ["pwd", ""]:
-        folder_backup_path = pwd
-    if not folder_backup_path.endswith("/"):
-        folder_backup_path = os.path.join(folder_backup_path, '')
-    db_dump_path = config.get('settings', 'db_dump_path', fallback='pwd')
-    if db_dump_path in ["pwd", ""]:
-        db_dump_path = pwd
+    folder_backup_path, db_dump_path = resolve_output_paths(config, pwd)
 
     # The git clone replaces the Moodle code directory and a partial backup copies
     # it: backups or dumps stored inside it, from this run or earlier ones, would be

@@ -13,7 +13,7 @@ def test_all_existing_flags_are_accepted():
         "--dry-run",
     ]
     args = parse_args(flags)
-    assert all(vars(args).values())
+    assert all(getattr(args, flag[2:].replace("-", "_")) for flag in flags)
 
 
 def test_defaults_are_all_false():

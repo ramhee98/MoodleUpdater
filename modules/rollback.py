@@ -1,0 +1,279 @@
+"""Rollback: put an earlier run's directory backup and DB dump back in place.
+
+Only reachable through --rollback with allow_rollback = True in config.ini. The
+current code is moved aside (never deleted) and, unless disabled, the current
+database is dumped first, so a rollback can itself be undone.
+"""
+import datetime
+import logging
+import os
+import re
+import shutil
+import stat
+import subprocess
+import time
+
+from modules.db_tools import db_host_args, resolve_db_tool, sanitize_db_output
+from modules.moodle_version import MoodleVersionChecker
+from modules.run_records import load_run_records
+
+# Written by mysqldump/mariadb-dump as the last line of a complete dump.
+DUMP_COMPLETED_MARKER = "-- Dump completed"
+# With --databases the dump selects its database near the top.
+_USE_RE = re.compile(r"^USE `((?:[^`]|``)+)`;", re.MULTILINE)
+_HEAD_BYTES = 256 * 1024
+_TAIL_BYTES = 4096
+
+
+# --- what to restore -----------------------------------------------------------------
+
+def dump_database_name(path):
+    """Database the dump restores into (its USE statement), or None."""
+    with open(path, "rb") as f:
+        head = f.read(_HEAD_BYTES).decode("utf-8", errors="replace")
+    match = _USE_RE.search(head)
+    return match.group(1).replace("``", "`") if match else None
+
+
+def dump_is_complete(path):
+    """True if the dump ends with the completion marker (a dump cut off by a full
+    disk or a lost connection does not)."""
+    with open(path, "rb") as f:
+        f.seek(0, os.SEEK_END)
+        f.seek(max(0, f.tell() - _TAIL_BYTES))
+        tail = f.read().decode("utf-8", errors="replace")
+    return DUMP_COMPLETED_MARKER in tail
+
+
+def validate_dump(path, dbname):
+    """None if path is a complete dump of dbname, else the reason it is refused."""
+    try:
+        st = os.lstat(path)
+    except OSError as e:
+        return f"cannot read the dump {path}: {e}"
+    if not stat.S_ISREG(st.st_mode):
+        return f"{path} is not a regular file"
+    try:
+        if not dump_is_complete(path):
+            return f"{path} is incomplete (no '{DUMP_COMPLETED_MARKER}' line at the end)"
+        name = dump_database_name(path)
+    except OSError as e:
+        return f"cannot read the dump {path}: {e}"
+    if name is None:
+        return f"{path} does not select a database (no USE statement); it was not made by MoodleUpdater"
+    if name != dbname:
+        return f"{path} is a dump of database '{name}', but the configured database is '{dbname}'"
+    return None
+
+
+def code_root_of_backup(backup_folder, moodle, backup_type=None):
+    """The Moodle code folder inside a directory backup: the backup itself for a
+    partial backup, <backup>/<moodle> for a full one. Without a known type (a
+    backup given by hand) a full backup is recognized by its <moodle> folder."""
+    if backup_type is None:
+        nested = os.path.join(backup_folder, moodle)
+        backup_type = "full" if os.path.isdir(nested) and not os.path.islink(nested) else "partial"
+    return os.path.join(backup_folder, moodle) if backup_type == "full" else backup_folder
+
+
+def validate_code_backup(root):
+    """None if root looks like a restorable Moodle code folder, else the reason."""
+    if os.path.islink(root) or not os.path.isdir(root):
+        return f"{root} is not a directory"
+    if not os.path.isfile(os.path.join(root, "config.php")):
+        return f"{root} has no config.php"
+    if MoodleVersionChecker(root, None, None).get_local_version()[1] == "Unknown":
+        return f"{root} has no readable version.php"
+    return None
+
+
+def eligible_records(directory, moodle, moodle_path, restore_code, restore_db):
+    """Run records of this Moodle instance whose needed backup and/or dump exist,
+    newest first. Records of other instances with the same folder name are ignored."""
+    wanted = os.path.realpath(moodle_path)
+    result = []
+    for record in load_run_records(directory, moodle):
+        if record.get("moodle_path") and os.path.realpath(record["moodle_path"]) != wanted:
+            continue
+        if restore_code and not (record.get("backup_folder") and os.path.isdir(record["backup_folder"])):
+            continue
+        if restore_db and not (record.get("dump_file") and os.path.isfile(record["dump_file"])):
+            continue
+        result.append(record)
+    return result
+
+
+def _age(timestamp, now=None):
+    try:
+        then = datetime.datetime.strptime(timestamp, "%Y-%m-%d-%H-%M-%S")
+    except ValueError:
+        return "unknown age"
+    seconds = ((now or datetime.datetime.now()) - then).total_seconds()
+    if seconds < 3600:
+        return f"{max(0, int(seconds // 60))} min ago"
+    if seconds < 86400:
+        return f"{int(seconds // 3600)} h ago"
+    days = int(seconds // 86400)
+    return f"{days} day{'s' if days != 1 else ''} ago"
+
+
+def describe_record(record, now=None):
+    """One line describing a run for the selection list."""
+    try:
+        when = datetime.datetime.strptime(record["timestamp"], "%Y-%m-%d-%H-%M-%S").strftime("%Y-%m-%d %H:%M")
+    except ValueError:
+        when = record["timestamp"]
+    contents = []
+    if record.get("backup_folder"):
+        contents.append(f"{record.get('backup_type') or 'directory'} backup")
+    if record.get("dump_file"):
+        contents.append("dump")
+    versions = f"{record.get('release_before') or '?'} -> {record.get('release_after') or '?'}"
+    status = "" if record.get("succeeded") else "  [update failed]"
+    return f"{when}  {versions}  {' + '.join(contents)}  ({_age(record['timestamp'], now)}){status}"
+
+
+def select_record(records, run):
+    """The record named by --rollback-run (a timestamp or 'latest'), or None."""
+    if not records:
+        return None
+    if run == "latest":
+        return records[0]
+    return next((r for r in records if r["timestamp"] == run), None)
+
+
+# --- doing it ------------------------------------------------------------------------
+
+def _quote_identifier(name):
+    return "`" + name.replace("`", "``") + "`"
+
+
+class Rollback:
+    """Restores code and/or database. Each step returns True on success and logs
+    what it did; paths needed to undo the rollback end up in the attributes."""
+
+    def __init__(self, path, moodle, dry_run=False, db=None):
+        self.path = path
+        self.moodle = moodle
+        self.dry_run = dry_run
+        # (dbname, dbuser, dbpass, dbhost), or None when the database is not restored
+        self.db = db
+        self.timestamp = time.strftime('%Y-%m-%d-%H-%M-%S')
+        # Where the replaced code was moved (None until restore_code() succeeds)
+        self.aside_path = None
+        # Set once tables were dropped: from then on the database is not the old one
+        self.db_touched = False
+
+    @property
+    def live_path(self):
+        return os.path.join(self.path, self.moodle)
+
+    def restore_code(self, source_root):
+        """Copy source_root next to the live code, then swap: the live code is moved
+        aside to .<moodle>_rolledback_<timestamp> and kept."""
+        staging = os.path.join(self.path, f".{self.moodle}_rollback_{self.timestamp}")
+        aside = os.path.join(self.path, f".{self.moodle}_rolledback_{self.timestamp}")
+        live = self.live_path
+        if self.dry_run:
+            logging.info(f"[Dry Run] Would copy {source_root} to {staging}")
+            logging.info(f"[Dry Run] Would move {live} aside to {aside} and put the copy in its place")
+            self.aside_path = aside
+            return True
+
+        logging.info(f"Copying the code from {source_root}...")
+        try:
+            os.mkdir(staging, 0o700)
+            # -a keeps symlinks, permissions, ownership and timestamps of the backup.
+            subprocess.run(['rsync', '-a', os.path.join(source_root, ''), staging], check=True,
+                           stdin=subprocess.DEVNULL)
+            live_mode = stat.S_IMODE(os.stat(live).st_mode) if os.path.isdir(live) else 0o755
+            os.chmod(staging, live_mode)
+        except (OSError, subprocess.CalledProcessError) as e:
+            logging.error(f"Copying the code backup failed: {e}. The current code was left untouched.")
+            shutil.rmtree(staging, ignore_errors=True)
+            return False
+
+        moved = False
+        try:
+            if os.path.lexists(live):
+                os.rename(live, aside)
+                moved = True
+                # Holds config.php (DB password): keep it private while it waits.
+                os.chmod(aside, 0o700)
+            os.rename(staging, live)
+        except OSError as e:
+            logging.error(f"Could not swap in the restored code: {e}")
+            if moved and not os.path.lexists(live):
+                try:
+                    os.rename(aside, live)
+                    logging.info("The current code was put back.")
+                except OSError as restore_error:
+                    logging.critical(f"Could not put the current code back either: {restore_error}. "
+                                     f"Restore it manually with: mv '{aside}' '{live}'")
+            shutil.rmtree(staging, ignore_errors=True)
+            return False
+        self.aside_path = aside if moved else None
+        logging.info(f"Code restored from {source_root}." + (f" The replaced code is kept at {aside}." if moved else ""))
+        return True
+
+    def _mysql(self, *args, **kwargs):
+        dbname, dbuser, dbpass, dbhost = self.db
+        command = [resolve_db_tool('mariadb', 'mysql'), '-u', dbuser, *db_host_args(dbhost), *args]
+        return subprocess.run(command, capture_output=True, text=True, env={**os.environ, 'MYSQL_PWD': dbpass},
+                              **kwargs)
+
+    def _tables(self):
+        """[(name, type)] of everything in the database, or None on error."""
+        result = self._mysql('-N', '-B', self.db[0], '-e',
+                             "SELECT table_name, table_type FROM information_schema.tables "
+                             "WHERE table_schema = DATABASE();", stdin=subprocess.DEVNULL)
+        if result.returncode != 0:
+            logging.error(f"Could not list the tables of {self.db[0]}: {sanitize_db_output(result.stderr, self.db[2])}")
+            return None
+        tables = []
+        for line in result.stdout.splitlines():
+            name, _, kind = line.partition("\t")
+            if name:
+                tables.append((name, kind))
+        return tables
+
+    def restore_database(self, dump):
+        """Drop every table and view of the database (not the database itself: that
+        needs no extra privileges and keeps its character set and grants), then load
+        the dump."""
+        dbname, _, dbpass, _ = self.db
+        if self.dry_run:
+            logging.info(f"[Dry Run] Would drop all tables and views in database {dbname}")
+            logging.info(f"[Dry Run] Would load {dump} into {dbname}")
+            return True
+
+        tables = self._tables()
+        if tables is None:
+            return False
+        views = [name for name, kind in tables if kind == "VIEW"]
+        base = [name for name, kind in tables if kind != "VIEW"]
+        statements = ["SET FOREIGN_KEY_CHECKS=0;"]
+        if views:
+            statements.append(f"DROP VIEW IF EXISTS {', '.join(map(_quote_identifier, views))};")
+        if base:
+            statements.append(f"DROP TABLE IF EXISTS {', '.join(map(_quote_identifier, base))};")
+        logging.info(f"Dropping {len(base)} table(s) and {len(views)} view(s) in database {dbname}...")
+        self.db_touched = True
+        result = self._mysql(dbname, input="\n".join(statements) + "\n")
+        if result.returncode != 0:
+            logging.error(f"Dropping the tables failed: {sanitize_db_output(result.stderr, dbpass)}")
+            return False
+
+        logging.info(f"Loading {dump} into {dbname} (this can take a while)...")
+        start = time.time()
+        try:
+            with open(dump) as source:
+                result = self._mysql('--max_allowed_packet=100M', dbname, stdin=source)
+        except OSError as e:
+            logging.error(f"Could not read {dump}: {e}")
+            return False
+        if result.returncode != 0:
+            logging.error(f"Loading the dump failed: {sanitize_db_output(result.stderr, dbpass)}")
+            return False
+        logging.info(f"Database restored from {dump} in {int(time.time() - start)} seconds.")
+        return True

@@ -60,6 +60,8 @@ if script == "maintenance.php":
     if code == 0:
         state("maintenance", "on" if enable else "off")
     sys.exit(code)
+if script == "purge_caches.php":
+    sys.exit(rc("FAKE_PURGE_RC"))
 if script == "upgrade.php":
     log("upgrade-context", state("webserver") or "unknown", state("maintenance") or "off")
     print("== Upgrading core ==")
@@ -87,12 +89,15 @@ sys.exit(1 if os.environ.get("FAKE_CHOWN_FAIL") else 0)
 ''',
     "mariadb-dump": '''
 log("mariadb-dump", *sys.argv[1:])
-print("-- partial dump of " + sys.argv[-1])
+print("-- MariaDB dump 10.19")
+print("CREATE DATABASE /*!32312 IF NOT EXISTS*/ `" + sys.argv[-1] + "`;")
+print("USE `" + sys.argv[-1] + "`;")
+print("-- tables: " + (state("db_content") or "current"))
 code = rc("FAKE_DUMP_RC")
 if code:
     print("mariadb-dump: Lost connection", file=sys.stderr)
     sys.exit(code)
-print("-- dump complete")
+print("-- Dump completed on 2026-01-01  0:00:00")
 ''',
     "mariadb-show": '''
 log("mariadb-show", *sys.argv[1:])
@@ -106,6 +111,26 @@ if os.environ.get("FAKE_MYSQL_FAIL"):
     sys.exit(1)
 if "SELECT VERSION();" in sys.argv:
     print(os.environ.get("FAKE_DB_VERSION", "10.11.6-MariaDB-0+deb12u1"))
+    sys.exit(0)
+if "-e" in sys.argv and "table_type" in sys.argv[sys.argv.index("-e") + 1]:
+    tables = state("db_tables")
+    if tables != "none":
+        print("mdl_config\\tBASE TABLE\\nmdl_user\\tBASE TABLE\\nmdl_report\\tVIEW", end="")
+    sys.exit(0)
+if "-e" not in sys.argv:
+    # SQL on stdin: dropping the tables, or loading a dump.
+    sql = sys.stdin.read()
+    if sql.startswith("SET FOREIGN_KEY_CHECKS=0;"):
+        log("mariadb-drop", sql)
+        state("db_tables", "none")
+        state("db_content", "")
+        sys.exit(0)
+    log("mariadb-import", sys.argv[-1])
+    if rc("FAKE_IMPORT_RC"):
+        print("ERROR 2006: MySQL server has gone away", file=sys.stderr)
+        sys.exit(rc("FAKE_IMPORT_RC"))
+    state("db_content", "restored from " + sql.splitlines()[-1] if sql else "empty")
+    state("db_tables", "")
     sys.exit(0)
 print("db\\t100.00")
 ''',
@@ -137,7 +162,7 @@ def make_upstream(path, versions=(OLD_VERSION, NEW_VERSION), extra=None):
     Returns the hash of each commit. extra(repo_path) can add files to the last commit."""
     os.makedirs(path)
     git("init", "-q", "-b", "MOODLE_TEST", cwd=path)
-    for name in ("checks.php", "upgrade.php", "maintenance.php"):
+    for name in ("checks.php", "upgrade.php", "maintenance.php", "purge_caches.php"):
         _write(os.path.join(path, "admin", "cli", name), "<?php // handled by the fake php\n")
     _write(os.path.join(path, "mod", "forum", "version.php"), "<?php\n")
     commits = []

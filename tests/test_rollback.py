@@ -1,0 +1,276 @@
+"""--rollback: opt-in restore of an earlier run's code and database."""
+import datetime
+import os
+
+import pytest
+from helpers import NEW_VERSION, OLD_VERSION, Site
+
+from modules.cli import parse_args
+from modules.rollback import describe_record, eligible_records, select_record, validate_dump
+from modules.run_records import load_run_records, write_run_record
+
+UPDATE = ["--non-interactive", "--directory-backup", "--db-dump", "--git-clone",
+          "--moodle-cli-upgrade", "--restart-webserver"]
+ROLLBACK = ["--rollback", "--non-interactive", "--rollback-run", "latest"]
+
+
+def _out(result):
+    return result.stdout + result.stderr
+
+
+# --- options ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("argv", [
+    ["--rollback", "--git-clone"],
+    ["--rollback", "--db-dump"],
+    ["--rollback", "--restart-webserver"],
+    ["--rollback-run", "latest"],
+    ["--rollback-no-safety-dump"],
+    ["--rollback", "--rollback-code-only", "--rollback-db-only"],
+    ["--rollback", "--rollback-run", "latest", "--rollback-dump", "x.sql"],
+    ["--rollback", "--rollback-backup", "dir", "--rollback-code-only"],
+])
+def test_contradictory_options_are_rejected(argv, capsys):
+    with pytest.raises(SystemExit) as exc:
+        parse_args(argv)
+    assert exc.value.code == 2
+
+
+def test_valid_rollback_options():
+    args = parse_args(["--rollback", "--non-interactive", "--dry-run", "--rollback-run", "latest",
+                       "--rollback-db-only", "--rollback-no-safety-dump", "--skip-disk-space-check"])
+    assert args.rollback and args.rollback_run == "latest"
+
+
+# --- dump and record checks ------------------------------------------------------------
+
+def _dump(path, db="moodle", complete=True):
+    lines = ["-- MariaDB dump", f"USE `{db}`;", "CREATE TABLE mdl_user (id int);"]
+    if complete:
+        lines.append("-- Dump completed on 2026-01-01  0:00:00")
+    path.write_text("\n".join(lines) + "\n")
+    return str(path)
+
+
+def test_validate_dump(tmp_path):
+    assert validate_dump(_dump(tmp_path / "ok.sql"), "moodle") is None
+    assert "incomplete" in validate_dump(_dump(tmp_path / "cut.sql", complete=False), "moodle")
+    assert "database 'other'" in validate_dump(_dump(tmp_path / "other.sql", db="other"), "moodle")
+    (tmp_path / "nouse.sql").write_text("-- Dump completed\n")
+    assert "no USE statement" in validate_dump(str(tmp_path / "nouse.sql"), "moodle")
+    os.symlink(tmp_path / "ok.sql", tmp_path / "link.sql")
+    assert "not a regular file" in validate_dump(str(tmp_path / "link.sql"), "moodle")
+    assert "cannot read" in validate_dump(str(tmp_path / "missing.sql"), "moodle")
+
+
+def test_eligible_records_filter_by_instance_and_existing_files(tmp_path):
+    backup = tmp_path / "moodle_bak_partial_2026-01-01-00-00-00"
+    backup.mkdir()
+    dump = _dump(tmp_path / "moodle_2026-01-01-00-00-00.sql")
+    live = str(tmp_path / "www" / "moodle")
+    write_run_record(str(tmp_path), "moodle", "2026-01-01-00-00-00", moodle_path=live,
+                     backup_folder=str(backup), dump_file=dump)
+    write_run_record(str(tmp_path), "moodle", "2026-02-01-00-00-00", moodle_path="/other/site/moodle",
+                     backup_folder=str(backup), dump_file=dump)
+    write_run_record(str(tmp_path), "moodle", "2026-03-01-00-00-00", moodle_path=live,
+                     backup_folder=str(backup), dump_file=str(tmp_path / "pruned.sql"))
+    both = eligible_records(str(tmp_path), "moodle", live, True, True)
+    assert [r["timestamp"] for r in both] == ["2026-01-01-00-00-00"]
+    code = eligible_records(str(tmp_path), "moodle", live, True, False)
+    assert [r["timestamp"] for r in code] == ["2026-03-01-00-00-00", "2026-01-01-00-00-00"]
+    assert select_record(code, "latest")["timestamp"] == "2026-03-01-00-00-00"
+    assert select_record(code, "2026-01-01-00-00-00")["timestamp"] == "2026-01-01-00-00-00"
+    assert select_record(code, "2020-01-01-00-00-00") is None
+
+
+def test_describe_record():
+    record = {"timestamp": "2026-12-03-14-02-00", "release_before": "4.5.3", "release_after": "5.2+",
+              "backup_folder": "/b", "backup_type": "partial", "dump_file": "/d", "succeeded": False}
+    line = describe_record(record, now=datetime.datetime(2026, 12, 4, 15, 0))
+    assert line == "2026-12-03 14:02  4.5.3 -> 5.2+  partial backup + dump  (1 day ago)  [update failed]"
+
+
+# --- end to end ------------------------------------------------------------------------
+
+@pytest.fixture
+def updated_site(tmp_path):
+    """A site that was updated from OLD_VERSION to NEW_VERSION with backup, dump and record."""
+    site = Site(tmp_path)
+    result = site.run(*UPDATE)
+    assert result.returncode == 0, _out(result)
+    assert site.live_version() == NEW_VERSION
+    site.write_config(allow_rollback="True")
+    open(site.fake_log, "w").close()
+    return site
+
+
+def _aside_dirs(site):
+    return [n for n in os.listdir(site.www) if n.startswith(".moodle_rolledback_")]
+
+
+def _safety_dumps(site):
+    return [n for n in os.listdir(site.dumps) if n.endswith("_before_rollback.sql")]
+
+
+def test_denied_by_default(tmp_path):
+    site = Site(tmp_path)
+    site.run(*UPDATE)
+    open(site.fake_log, "w").close()
+    result = site.run("--rollback")
+    assert result.returncode == 1
+    assert "Rollback is disabled. Set allow_rollback = True" in _out(result)
+    assert site.live_version() == NEW_VERSION
+    assert site.calls() == []
+    assert "Pull MoodleUpdater" not in _out(result)
+
+
+def test_full_rollback(updated_site):
+    site = updated_site
+    result = site.run(*ROLLBACK)
+    out = _out(result)
+    assert result.returncode == 0, out
+    assert site.live_version() == OLD_VERSION
+    assert os.path.isfile(os.path.join(site.live, "config.php"))
+    # The replaced code is kept, privately.
+    (aside,) = _aside_dirs(site)
+    assert NEW_VERSION in open(os.path.join(site.www, aside, "version.php")).read()
+    assert os.stat(os.path.join(site.www, aside)).st_mode & 0o777 == 0o700
+    # Safety dump first, then drop and import, all with the webserver down.
+    assert len(_safety_dumps(site)) == 1
+    names = [c[0] for c in site.calls()]
+    assert names.index("mariadb-dump") < names.index("mariadb-drop") < names.index("mariadb-import")
+    (drop,) = site.calls("mariadb-drop")
+    assert "DROP VIEW IF EXISTS `mdl_report`;" in drop[1]
+    assert "DROP TABLE IF EXISTS `mdl_config`, `mdl_user`;" in drop[1]
+    assert [c[1] for c in site.calls("systemctl")] == ["stop", "start"]
+    assert ["php", "purge_caches.php"] in site.calls("php")
+    assert "Undo with" in out
+
+
+def test_interactive_rollback_needs_the_database_name(updated_site):
+    site = updated_site
+    result = site.run("--rollback", input="1\nwrong\n")
+    assert result.returncode == 1
+    assert "Rollback canceled; nothing was changed" in _out(result)
+    assert site.live_version() == NEW_VERSION
+    assert site.calls("systemctl") == [] and site.calls("mariadb-drop") == []
+
+    result = site.run("--rollback", input="1\nmoodle\n")
+    assert result.returncode == 0, _out(result)
+    assert "Available runs to roll back to:" in result.stdout
+    assert site.live_version() == OLD_VERSION
+
+
+def test_non_interactive_needs_rollback_run(updated_site):
+    result = updated_site.run("--rollback", "--non-interactive")
+    assert result.returncode == 1
+    assert "needs --rollback-run <timestamp|latest>" in _out(result)
+    assert updated_site.live_version() == NEW_VERSION
+
+
+def test_unknown_run_is_refused(updated_site):
+    result = updated_site.run("--rollback", "--non-interactive", "--rollback-run", "2020-01-01-00-00-00")
+    assert result.returncode == 1
+    assert "No restorable run" in _out(result)
+
+
+def test_truncated_dump_is_refused(updated_site):
+    site = updated_site
+    (record,) = load_run_records(site.backups, "moodle")
+    with open(record["dump_file"]) as f:
+        lines = f.read().splitlines()
+    with open(record["dump_file"], "w") as f:
+        f.write("\n".join(lines[:-1]) + "\n")
+    result = site.run(*ROLLBACK)
+    assert result.returncode == 1
+    assert "incomplete" in _out(result)
+    assert site.live_version() == NEW_VERSION
+    assert site.calls("systemctl") == []
+
+
+def test_failed_import_keeps_webserver_stopped_and_safety_dump(updated_site):
+    site = updated_site
+    result = site.run(*ROLLBACK, FAKE_IMPORT_RC=1)
+    out = _out(result)
+    assert result.returncode == 1
+    assert [c[1] for c in site.calls("systemctl")] == ["stop"]
+    assert "left stopped" in out
+    (safety,) = _safety_dumps(site)
+    assert f"mariadb -u moodleuser -p moodle < '{os.path.join(site.dumps, safety)}'" in out
+
+
+def test_failed_code_copy_changes_nothing(updated_site):
+    site = updated_site
+    (record,) = load_run_records(site.backups, "moodle")
+    os.remove(os.path.join(record["backup_folder"], "config.php"))
+    result = site.run(*ROLLBACK)
+    assert result.returncode == 1
+    assert "has no config.php" in _out(result)
+    assert site.live_version() == NEW_VERSION
+    assert site.calls("mariadb-dump") == []
+
+
+def test_dry_run_changes_nothing(updated_site):
+    site = updated_site
+    result = site.run(*ROLLBACK, "--dry-run")
+    out = _out(result)
+    assert result.returncode == 0, out
+    assert site.live_version() == NEW_VERSION
+    assert _aside_dirs(site) == [] and _safety_dumps(site) == []
+    assert site.calls("systemctl") == [] and site.calls("mariadb-drop") == [] and site.calls("mariadb-import") == []
+    assert "[Dry Run] Would load" in out
+
+
+def test_code_only(updated_site):
+    site = updated_site
+    result = site.run(*ROLLBACK, "--rollback-code-only")
+    assert result.returncode == 0, _out(result)
+    assert site.live_version() == OLD_VERSION
+    assert site.calls("mariadb-drop") == [] and _safety_dumps(site) == []
+    assert "Only the code is restored" in _out(result)
+
+
+def test_db_only_without_safety_dump(updated_site):
+    site = updated_site
+    result = site.run(*ROLLBACK, "--rollback-db-only", "--rollback-no-safety-dump")
+    assert result.returncode == 0, _out(result)
+    assert site.live_version() == NEW_VERSION
+    assert site.calls("mariadb-import") and _safety_dumps(site) == []
+    assert "No safety dump was made" in _out(result)
+
+
+def test_manual_paths_without_record(updated_site):
+    site = updated_site
+    (record,) = load_run_records(site.backups, "moodle")
+    os.remove(record["record_path"])
+    result = site.run(*ROLLBACK[:2])
+    assert result.returncode == 1
+    assert "--rollback-backup <dir>" in _out(result)
+    result = site.run("--rollback", "--non-interactive", "--rollback-backup", record["backup_folder"],
+                      "--rollback-dump", record["dump_file"])
+    assert result.returncode == 0, _out(result)
+    assert site.live_version() == OLD_VERSION
+    assert site.calls("mariadb-import")
+
+
+def test_code_root_of_backup(tmp_path):
+    from modules.rollback import code_root_of_backup
+    full = tmp_path / "moodle_bak_full_x"
+    (full / "moodle").mkdir(parents=True)
+    partial = tmp_path / "moodle_bak_partial_x"
+    partial.mkdir()
+    assert code_root_of_backup(str(full), "moodle") == str(full / "moodle")
+    assert code_root_of_backup(str(partial), "moodle") == str(partial)
+    assert code_root_of_backup(str(partial), "moodle", "full") == str(partial / "moodle")
+    assert code_root_of_backup(str(full), "moodle", "partial") == str(full)
+
+
+def test_rollback_from_full_backup(tmp_path):
+    site = Site(tmp_path)
+    result = site.run(*UPDATE, "--full-backup")
+    assert result.returncode == 0, _out(result)
+    site.write_config(allow_rollback="True")
+    result = site.run(*ROLLBACK)
+    assert result.returncode == 0, _out(result)
+    assert site.live_version() == OLD_VERSION
+    assert os.path.isfile(os.path.join(site.live, "config.php"))

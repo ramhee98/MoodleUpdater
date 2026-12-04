@@ -76,6 +76,8 @@
     - `moodle_backup.py` - Manages backup operations
     - `moodle_version.py` - Version checking and comparison
     - `requirements.py` - Checks PHP, database and Moodle versions against the target's environment.xml
+    - `rollback.py` - Opt-in rollback of an earlier run's code and database
+    - `run_records.py` - Run records that tie a run's backup and dump together
     - `service_manager.py` - Web server and database service management
     - `steps.py` - Runs update steps (also in parallel) and records failures
     - `system_monitor.py` - System resource monitoring during operations
@@ -121,6 +123,7 @@
    - **php_cli_user**: Optional. When set (e.g. `www-data`) and the script runs as root, Moodle's PHP CLI scripts (`upgrade.php`, `checks.php`, `maintenance.php`) run as this user through `runuser`, as Moodle recommends, so core and plugin upgrade code does not run with root privileges. Leave it empty to keep running them as root. Before you switch, make sure `moodledata` is writable by that user.
    - **folder_backup_path**: Directory where backup folders are stored. `pwd` or an empty value means the MoodleUpdater directory itself (not the current working directory).
    - **db_dump_path**: Directory where DB dumps are stored. `pwd` or an empty value means the MoodleUpdater directory itself.
+   - **allow_rollback**: Allow `--rollback` (see [Rollback](#rollback)). Default is False, and `--rollback` refuses to run while it is. There is no command-line override.
    - **keep_backups**: Number of directory backups and DB dumps to keep. After a run without errors, older backups of the same kind are deleted: full and partial backups are counted separately, dumps per database. Only kinds the run produced are cleaned up, so the newest copy kept is always the fresh one. Empty or `0` keeps everything (the default). Backups are recognized by name (`<moodle>_bak_<type>_<timestamp>`), so don't let two Moodle instances with the same folder name share `folder_backup_path` when this is set. Nothing is deleted after a failed run.
    - Each run that makes a directory backup or DB dump also writes a small run record, `<moodle>_run_<timestamp>.json`, to `folder_backup_path` (mode 0600). It names that run's backup folder and dump, the Moodle version before and after and whether the run succeeded, so `--rollback` can restore code and database that belong together. `keep_backups` removes a record once both its backup and its dump are gone.
    - Neither location may be inside the Moodle code folder (`path`/`moodle`), because the git clone replaces that folder. The script refuses to start if it is. If they are inside `path`, a full backup skips earlier backups, dumps and the lock file instead of copying them again.
@@ -209,6 +212,11 @@ python3 moodle_updater.py [options]
 - `--restore-plugins-manual` - Prompt y/n for each plugin instead of restoring all of them (default: False) (used only with --restore-plugins; requires interactive mode)
 - `--skip-disk-space-check` - Start even if the disk space check fails (default: False). See Disk Space Check under Features.
 - `--skip-requirements-check` - Update even if the server requirements check fails (default: False). See Server Requirements Check under Features.
+- `--rollback` - Restore the code and database of an earlier run instead of updating. Needs `allow_rollback = True`. See [Rollback](#rollback).
+- `--rollback-run <timestamp|latest>` - The run to restore (required with `--non-interactive`).
+- `--rollback-backup <dir>` / `--rollback-dump <file>` - Restore this directory backup and/or dump instead of a recorded run.
+- `--rollback-code-only` / `--rollback-db-only` - Restore only the code or only the database of the chosen run.
+- `--rollback-no-safety-dump` - Do not dump the current database before replacing it.
 - `--dry-run` - Run in dry run mode without making any changes (default: False). Does not require root. See [Dry Run](#dry-run).
 
 `--restore-submodules` and `--restore-plugins` always restore from the directory backup made in the same run, never from an older backup that happens to be on disk.
@@ -336,6 +344,24 @@ Exit codes:
 - no database connection: neither the connection check nor the dump-size query runs
 
 The only things a dry run writes are its log output. If `log_to_file` is enabled, that includes the log file. It does read the live installation and, for the remote version check, fetches `version.php` from the configured repository over HTTP.
+
+### Rollback
+
+`--rollback` puts an earlier run's directory backup and DB dump back in place, for example after an upgrade that broke the site. It is **disabled by default**: set `allow_rollback = True` in `config.ini` to use it. It replaces all data written to the database since that dump (grades, submissions, logins), so it is meant for going back shortly after a failed update, not for disaster recovery.
+
+```bash
+sudo python3 moodle_updater.py --rollback                       # choose a run from a list
+sudo python3 moodle_updater.py --rollback --dry-run             # show what would happen
+sudo python3 moodle_updater.py --rollback --non-interactive --rollback-run latest
+```
+
+- **Which run**: runs are found through their run records, so only runs made with a version that writes them can be chosen, and only those of the configured Moodle folder. Interactively you pick one from a list (date, version before and after, backup type, failed or not); with `--non-interactive`, `--rollback-run` is required. Older backups can be restored with `--rollback-backup` and `--rollback-dump`.
+- **Checks first**: the code backup must contain `config.php` and `version.php`, and the dump must be complete (end with `-- Dump completed`) and belong to the configured database. Disk space is checked too. Interactively you then confirm by typing the database name (or the Moodle folder name for a code-only rollback). Nothing is changed before that.
+- **Steps**: dump the current database as `<db>_<timestamp>_before_rollback.sql` (never removed by `keep_backups`; skip with `--rollback-no-safety-dump`), stop the webserver, copy the backup next to the live code and swap it in (the replaced code is kept, private, as `.<moodle>_rolledback_<timestamp>`), drop all tables and views of the database and load the dump, purge caches, run `checks.php`, start the webserver.
+- **Code and database together**: by default both are restored, because code and database of different versions usually do not work together. `--rollback-code-only` and `--rollback-db-only` restore one of them with a warning.
+- **If it fails**: when copying or swapping the code fails, the current code stays in place and the database is not touched. When loading the dump fails after the old tables were dropped, the webserver is **left stopped** and the log shows the command to load the safety dump.
+- **Undo**: the summary logs the commands to move the replaced code back and to load the safety dump.
+- `moodledata` is not restored, also not from a full backup. Self-update never runs during a rollback.
 
 ## Multithreading Efficiency
 

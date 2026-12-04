@@ -53,13 +53,65 @@ def build_parser():
                              "the target version requires (default: False)")
     parser.add_argument("--dry-run", action="store_true",
                         help="Run in dry run mode, no changes are made and root is not required (default: False)")
+    rollback = parser.add_argument_group(
+        "rollback", "Restore the code and database of an earlier run. Only works if allow_rollback = True is set "
+                    "in config.ini, and cannot be combined with the update options.")
+    rollback.add_argument("--rollback", action="store_true",
+                          help="Restore an earlier run's directory backup and DB dump (asks which one)")
+    rollback.add_argument("--rollback-run", metavar="TIMESTAMP|latest",
+                          help="The run to restore, by the timestamp of its run record or 'latest' "
+                               "(required with --non-interactive)")
+    rollback.add_argument("--rollback-backup", metavar="DIR",
+                          help="Restore the code from this directory backup instead of a recorded run")
+    rollback.add_argument("--rollback-dump", metavar="FILE",
+                          help="Restore the database from this dump instead of a recorded run")
+    rollback.add_argument("--rollback-code-only", action="store_true",
+                          help="Restore only the code of the chosen run, not its database")
+    rollback.add_argument("--rollback-db-only", action="store_true",
+                          help="Restore only the database of the chosen run, not its code")
+    rollback.add_argument("--rollback-no-safety-dump", action="store_true",
+                          help="Do not dump the current database before replacing it (default: False)")
     return parser
+
+
+# Options that belong to an update run and make no sense together with --rollback.
+UPDATE_OPTIONS = ("directory_backup", "db_dump", "git_clone", "moodle_cli_upgrade", "enable_maintenance_mode",
+                  "force_continue", "restart_webserver", "restart_database", "full_backup", "sync_submodules_off",
+                  "restore_submodules", "restore_plugins", "restore_plugins_manual", "skip_requirements_check")
+ROLLBACK_OPTIONS = ("rollback_run", "rollback_backup", "rollback_dump", "rollback_code_only", "rollback_db_only",
+                    "rollback_no_safety_dump")
+
+
+def _flag(name):
+    return "--" + name.replace("_", "-")
+
+
+def validate_args(args, parser):
+    """Reject option combinations that are contradictory (exits with code 2)."""
+    if args.rollback:
+        update = [_flag(name) for name in UPDATE_OPTIONS if getattr(args, name)]
+        if update:
+            parser.error(f"--rollback cannot be combined with update options: {', '.join(update)}")
+        if args.rollback_code_only and args.rollback_db_only:
+            parser.error("--rollback-code-only and --rollback-db-only exclude each other")
+        manual = args.rollback_backup or args.rollback_dump
+        if manual and args.rollback_run:
+            parser.error("--rollback-run cannot be combined with --rollback-backup / --rollback-dump")
+        if manual and (args.rollback_code_only or args.rollback_db_only):
+            parser.error("--rollback-backup / --rollback-dump already say what to restore; "
+                         "drop --rollback-code-only / --rollback-db-only")
+    else:
+        used = [_flag(name) for name in ROLLBACK_OPTIONS if getattr(args, name)]
+        if used:
+            parser.error(f"{', '.join(used)} only work together with --rollback")
+    return args
 
 
 def parse_args(argv=None):
     """Parse command-line arguments. Unknown flags are an error, so a typo such as
     --dryrun can never silently turn into a real run."""
-    return build_parser().parse_args(argv)
+    parser = build_parser()
+    return validate_args(parser.parse_args(argv), parser)
 
 
 def resolve_option(flag, question, default, non_interactive, non_interactive_default=False, confirm=None):

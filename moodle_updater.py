@@ -20,7 +20,7 @@ from modules.config_manager import SEPARATOR, ConfigManager
 from modules.moodle_version import MoodleVersionChecker
 from modules.requirements import (branch_version, check_requirements, get_db_server_version, get_php_version,
                                   parse_environment)
-from modules.db_tuning import ImportTuning
+from modules.db_tuning import ImportTuning, parse_memory_mode
 from modules.rollback import (Rollback, code_root_of_backup, describe_record, eligible_records, select_record,
                               validate_code_backup, validate_dump)
 from modules.run_records import write_run_record
@@ -397,6 +397,10 @@ def run_rollback(args, setup, pwd):
     safety_dump = bool(db) and not args.rollback_no_safety_dump
     tuning = None
     if db and ConfigManager.get_bool(config, 'settings', 'rollback_tune_db', fallback=False):
+        memory_mode = parse_memory_mode(config.get('settings', 'rollback_tune_db_memory', fallback='ask'))
+        if memory_mode is None:
+            logging.error("rollback_tune_db_memory must be ask, True or False. Nothing was changed.")
+            return 1
         tuning = ImportTuning(db[3], config.get('settings', 'rollback_tune_db_user', fallback='').strip(), dry_run)
 
     backup_manager = MoodleBackupManager(
@@ -407,10 +411,12 @@ def run_rollback(args, setup, pwd):
     needs = []
     if code_root:
         needs.append(("restored code", path, tree_size(code_root)))
-    if safety_dump and not dry_run:
+    db_size = None
+    if (safety_dump or tuning) and not dry_run:
         size_mb = SystemMonitor().get_database_size_mb(*db)
-        if size_mb is not None:
-            needs.append(("safety dump", db_dump_path, int(size_mb * 1024 * 1024)))
+        db_size = int(size_mb * 1024 * 1024) if size_mb is not None else None
+    if safety_dump and db_size is not None:
+        needs.append(("safety dump", db_dump_path, db_size))
     if not check_disk_space(needs):
         if args.skip_disk_space_check:
             logging.warning("Continuing despite the low disk space because --skip-disk-space-check is set.")
@@ -419,6 +425,24 @@ def run_rollback(args, setup, pwd):
         else:
             logging.error("Nothing was changed. Free up space, or use --skip-disk-space-check if the estimate is wrong.")
             return 1
+
+    # Memory settings depend on the machine: apply them only as configured.
+    memory_change = ""
+    if tuning and tuning.plan(db_size) and tuning.memory:
+        suggested = tuning.describe_memory()
+        if memory_mode == "true":
+            apply_memory = True
+        elif memory_mode == "ask" and not non_interactive:
+            apply_memory = bool(ApplicationSetup.confirm(
+                f"Temporarily raise {suggested} for the import (put back afterwards)?", "n"))
+        else:
+            apply_memory = False
+            logging.info(f"Not changing the memory settings ({suggested}): " + (
+                "rollback_tune_db_memory = False." if memory_mode == "false" else
+                "nobody can confirm in non-interactive mode; set rollback_tune_db_memory = True to apply them."))
+        if apply_memory:
+            tuning.include_memory()
+            memory_change = suggested
 
     # Say exactly what will happen and get an explicit confirmation.
     logging.info(SEPARATOR)
@@ -436,6 +460,8 @@ def run_rollback(args, setup, pwd):
     if tuning:
         logging.info("  - temporarily tune the database server for the import (rollback_tune_db); this affects "
                      "the whole server, not only this database, and is put back afterwards")
+        if memory_change:
+            logging.info(f"    including {memory_change}")
     logging.info(SEPARATOR)
     if not non_interactive:
         expected = db[0] if db else moodle

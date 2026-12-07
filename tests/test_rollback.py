@@ -390,3 +390,101 @@ def test_code_only_rollback_never_tunes(updated_site):
     result = site.run(*ROLLBACK, "--rollback-code-only")
     assert result.returncode == 0, _out(result)
     assert site.calls("mariadb-globals") == []
+
+
+# --- memory settings (rollback_tune_db_memory) -------------------------------------------
+
+BIG_DB = {"FAKE_DB_SIZE_MB": "8192", "FAKE_DISK_FREE": str(500 * 1024 ** 3)}
+MEMORY_SETS = [f"SET GLOBAL innodb_buffer_pool_size = {10 * 1024 ** 3};",
+               f"SET GLOBAL innodb_log_file_size = {1024 ** 3};"]
+MEMORY_RESTORES = ["SET GLOBAL innodb_buffer_pool_size = 134217728;",
+                   "SET GLOBAL innodb_log_file_size = 100663296;"]
+
+
+@pytest.fixture
+def big_server(updated_site, tmp_path):
+    """A local 32 GB server with 20 GB free and an 8 GB database."""
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text(f"MemTotal: {32 * 1024 ** 2} kB\nMemAvailable: {20 * 1024 ** 2} kB\n")
+    return updated_site, {**BIG_DB, "FAKE_MEMINFO": str(meminfo)}
+
+
+def _sets(site):
+    return [c[1] for c in site.calls("mariadb-set")]
+
+
+def test_memory_true_applies_and_puts_back(big_server):
+    site, env = big_server
+    _tuned(site, rollback_tune_db_memory="True")
+    result = site.run(*ROLLBACK, **env)
+    out = _out(result)
+    assert result.returncode == 0, out
+    sets = _sets(site)
+    assert sets[5:7] == MEMORY_SETS
+    assert sets[-2:] == MEMORY_RESTORES
+    assert "including innodb_buffer_pool_size 128M -> 10G, innodb_log_file_size 96M -> 1G" in out
+    assert "innodb_buffer_pool_size: 128M -> 10G" in out
+    # Permanent values are only recommended.
+    assert "consider adding to the [mysqld] section" in out
+    assert "  innodb_buffer_pool_size = 10G" in out and "  innodb_log_file_size = 1G" in out
+
+
+def test_memory_ask_is_not_applied_without_a_terminal(big_server):
+    site, env = big_server
+    _tuned(site)  # rollback_tune_db_memory defaults to ask
+    result = site.run(*ROLLBACK, **env)
+    out = _out(result)
+    assert result.returncode == 0, out
+    assert not set(MEMORY_SETS) & set(_sets(site)) and len(_sets(site)) == 10
+    assert "nobody can confirm in non-interactive mode" in out
+    assert "  innodb_buffer_pool_size = 10G" in out
+
+
+@pytest.mark.parametrize("answer, applied", [("y", True), ("n", False), ("", False)])
+def test_memory_ask_interactively(big_server, answer, applied):
+    site, env = big_server
+    _tuned(site, rollback_tune_db_memory="ask")
+    result = site.run("--rollback", input=f"1\n{answer}\nmoodle\n", **env)
+    out = _out(result)
+    assert result.returncode == 0, out
+    assert "Temporarily raise innodb_buffer_pool_size 128M -> 10G, innodb_log_file_size 96M -> 1G" in out
+    assert (MEMORY_SETS[0] in _sets(site)) is applied
+    assert site.live_version() == OLD_VERSION
+
+
+def test_memory_false_only_recommends(big_server):
+    site, env = big_server
+    _tuned(site, rollback_tune_db_memory="False")
+    result = site.run("--rollback", input="1\nmoodle\n", **env)
+    out = _out(result)
+    assert result.returncode == 0, out
+    assert "Temporarily raise" not in out
+    assert "rollback_tune_db_memory = False" in out
+    assert not set(MEMORY_SETS) & set(_sets(site))
+
+
+def test_value_capped_by_the_server_is_not_put_back(big_server):
+    site, env = big_server
+    _tuned(site, rollback_tune_db_memory="True")
+    result = site.run(*ROLLBACK, FAKE_SET_GLOBAL_IGNORED="innodb_buffer_pool_size", **env)
+    out = _out(result)
+    assert result.returncode == 0, out
+    assert "The database server kept innodb_buffer_pool_size at 128M" in out
+    assert MEMORY_RESTORES[0] not in _sets(site) and MEMORY_RESTORES[1] in _sets(site)
+
+
+def test_unknown_memory_only_recommends(updated_site):
+    site = _tuned(updated_site, rollback_tune_db_memory="True")
+    result = site.run(*ROLLBACK, **BIG_DB, FAKE_MEMINFO="/nonexistent/meminfo")
+    out = _out(result)
+    assert result.returncode == 0, out
+    assert MEMORY_SETS[0] not in _sets(site) and MEMORY_SETS[1] in _sets(site)
+    assert "free memory of the database server is unknown" in out
+
+
+def test_invalid_memory_mode_changes_nothing(updated_site):
+    site = _tuned(updated_site, rollback_tune_db_memory="sometimes")
+    result = site.run(*ROLLBACK)
+    assert result.returncode == 1
+    assert "rollback_tune_db_memory must be ask, True or False" in _out(result)
+    assert site.calls("mariadb-dump") == [] and site.calls("systemctl") == []

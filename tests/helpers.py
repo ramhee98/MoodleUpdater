@@ -113,6 +113,17 @@ if "SELECT VERSION();" in sys.argv:
     print(os.environ.get("FAKE_DB_VERSION", "10.11.6-MariaDB-0+deb12u1"))
     sys.exit(0)
 sql = sys.argv[sys.argv.index("-e") + 1] if "-e" in sys.argv else ""
+if sql.startswith("SELECT @@version"):
+    log("mariadb-memory")
+    print(os.environ.get("FAKE_DB_MEMORY", "10.11.6-MariaDB-0+deb12u1\t134217728\t100663296\t/var/lib/mysql/"))
+    sys.exit(0)
+if sql.startswith("SELECT @@GLOBAL.") and sql.count("@@") == 1:
+    # One variable: the value a SET GLOBAL left, else the server's default.
+    name = sql[len("SELECT @@GLOBAL."):].rstrip(";")
+    defaults = {"innodb_buffer_pool_size": "134217728", "innodb_log_file_size": "100663296",
+                "innodb_redo_log_capacity": "104857600"}
+    print(state("global_" + name) or defaults.get(name, ""))
+    sys.exit(0)
 if sql.startswith("SELECT @@GLOBAL."):
     log("mariadb-globals", sys.argv[sys.argv.index("-u") + 1] if "-u" in sys.argv else "",
         os.environ.get("MYSQL_PWD", ""))
@@ -127,6 +138,9 @@ if sql.startswith("SET GLOBAL "):
     if failing and failing in sql:
         print("ERROR 1227 (42000): Access denied; you need the SUPER privilege", file=sys.stderr)
         sys.exit(1)
+    name, _, value = sql[len("SET GLOBAL "):].rstrip(";").partition(" = ")
+    if name not in os.environ.get("FAKE_SET_GLOBAL_IGNORED", "").split(","):
+        state("global_" + name, value)
     sys.exit(0)
 if "-e" in sys.argv and "table_type" in sys.argv[sys.argv.index("-e") + 1]:
     tables = state("db_tables")
@@ -148,7 +162,7 @@ if "-e" not in sys.argv:
     state("db_content", "restored from " + sql.splitlines()[-1] if sql else "empty")
     state("db_tables", "")
     sys.exit(0)
-print("db\\t100.00")
+print("db\\t" + os.environ.get("FAKE_DB_SIZE_MB", "100.00"))
 ''',
 }
 
@@ -276,6 +290,9 @@ class Site:
                    "    _free = int(os.environ['FAKE_DISK_FREE'])\n"
                    "    shutil.disk_usage = lambda path: shutil._ntuple_diskusage(_free, 0, _free)\n"
                    # Serve "<repo>/raw/<branch>/<file>" from FAKE_RAW_DIR/<file>.
+                   "if os.environ.get('FAKE_MEMINFO'):\n"
+                   "    import modules.db_tuning as tuning\n"
+                   "    tuning.MEMINFO_PATH = os.environ['FAKE_MEMINFO']\n"
                    "if os.environ.get('FAKE_RAW_DIR'):\n"
                    "    import requests, types\n"
                    "    def _get(url, timeout=None):\n"

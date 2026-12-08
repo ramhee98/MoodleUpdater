@@ -7,6 +7,7 @@ import time
 import logging
 import shutil
 import subprocess
+import tempfile
 from modules.application_setup import ApplicationSetup
 from modules.config_manager import SEPARATOR
 from modules.db_tools import sanitize_db_output, db_host_args, resolve_db_tool
@@ -17,6 +18,16 @@ from modules.system_monitor import SystemMonitor
 
 # Default mode for config.php when the original's mode is unknown: owner rw, group r.
 DEFAULT_CONFIG_PHP_MODE = 0o640
+
+
+def run_git_outside_repositories(args):
+    """Run a git command that needs no repository (such as git config --file) from an
+    empty directory. git still looks for a repository in the current directory and
+    its parents, and a broken .git there (e.g. a stray submodule .git file in the
+    home directory) makes it fail with "not a git repository"."""
+    with tempfile.TemporaryDirectory() as empty:
+        env = {**os.environ, 'GIT_CEILING_DIRECTORIES': os.path.dirname(empty)}
+        return subprocess.run(['git', *args], cwd=empty, env=env, capture_output=True, text=True)
 
 
 def is_within(path, parent):
@@ -641,8 +652,7 @@ class MoodleBackupManager:
         gitmodules = os.path.join(moodle_root, '.gitmodules')
         if not os.path.isfile(gitmodules):
             return []
-        result = subprocess.run(['git', 'config', '--file', gitmodules, '--get-regexp', r'\.path$'],
-                                capture_output=True, text=True)
+        result = run_git_outside_repositories(['config', '--file', gitmodules, '--get-regexp', r'\.path$'])
         if result.returncode == 1:  # file exists but defines no submodules
             return []
         if result.returncode != 0:

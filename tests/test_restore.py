@@ -93,3 +93,18 @@ def test_restore_submodules_without_backup_keeps_existing_code(tmp_path, upstrea
                                       restore_submodules_from_backup=True)
     assert ok is False
     assert (site / "moodle" / "keep.php").exists()
+
+
+def test_submodules_are_read_despite_a_broken_git_in_the_current_directory(tmp_path, monkeypatch):
+    # A stray submodule .git file (e.g. in the home directory the script is started
+    # from) used to make "git config --file" fail with "not a git repository".
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / ".git").write_text("gitdir: ../../.git/modules/theme/boost_union\n")
+    backup = tmp_path / "backup"
+    backup.mkdir()
+    (backup / ".gitmodules").write_text('[submodule "boost_union"]\n\tpath = public/theme/boost_union\n'
+                                        '\turl = https://example.org/boost_union.git\n')
+    monkeypatch.chdir(home)
+    from modules.moodle_backup import MoodleBackupManager
+    assert MoodleBackupManager._read_submodule_paths(str(backup)) == ["public/theme/boost_union"]

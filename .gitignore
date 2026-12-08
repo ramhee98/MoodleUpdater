@@ -1,6 +1,8 @@
 config.ini
 *.sql
 *_bak_*
+# Run records written next to the backups (folder_backup_path = pwd)
+*_run_*.json
 *.log
 *.log.*
 *.lock

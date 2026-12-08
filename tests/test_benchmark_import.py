@@ -92,10 +92,11 @@ class FakeServer:
     def size(self, dbname):
         return 3 * MIB
 
-    def load(self, dbname, dump):
+    def load(self, dbname, dump, jobs=1):
+        self.calls.append(("load", jobs))
         if self.fail_tuned and FakeTuning.applied:
             raise RuntimeError("loading the dump failed: boom")
-        return 10.0 if not FakeTuning.applied else 5.0
+        return 10.0 if not FakeTuning.applied else 5.0 if jobs == 1 else 2.5
 
 
 class FakeTuning:
@@ -131,7 +132,7 @@ def fakes(monkeypatch, tmp_path):
     dump = tmp_path / "mock.sql"
     dump.write_text("x" * MIB)
     args = argparse.Namespace(dbhost="", user="", db="moodle_import_bench", runs=2, memory=False,
-                              drop_caches=False, keep_db=False)
+                              drop_caches=False, keep_db=False, variants=("untuned", "tuned"), jobs=4)
     return args, str(dump), monkeypatch
 
 
@@ -216,3 +217,38 @@ def test_existing_dump_is_reused_without_size_or_with_its_size(tmp_path, caplog)
         assert bench.main(["--generate-only", "--dump", str(dump)]) == 0
         assert bench.main(["--generate-only", "--size", "2M", "--dump", str(dump)]) == 0
     assert caplog.text.count("Reusing") == 2
+
+
+def test_parallel_variant_is_tuned_and_uses_the_jobs(fakes):
+    args, dump, monkeypatch = fakes
+    args.variants, args.runs = ("tuned", "parallel"), 1
+    server = FakeServer()
+    monkeypatch.setattr(bench, "Server", lambda dbhost, user: server)
+    results, _ = bench.run_benchmark(args, dump)
+    assert results == {"tuned": [5.0], "parallel": [2.5]}
+    assert [c for c in server.calls if c[0] == "load"] == [("load", 1), ("load", 4)]
+    assert len(FakeTuning.instances) == 2 and all(t.restored for t in FakeTuning.instances)
+
+
+def test_report_compares_against_the_first_variant(caplog):
+    with caplog.at_level("INFO"):
+        speedups = bench.report({"tuned": [10.0], "parallel": [4.0]}, {"x": "1"}, MIB)
+    assert speedups == {"tuned": 1.0, "parallel": 2.5}
+    assert "2.50x vs tuned" in caplog.text
+
+
+@pytest.mark.parametrize("text, variants", [("untuned,tuned", ("untuned", "tuned")),
+                                            (" parallel , tuned ", ("parallel", "tuned"))])
+def test_parse_variants(text, variants):
+    assert bench.parse_variants(text) == variants
+
+
+@pytest.mark.parametrize("text", ["", "fast", "tuned,tuned"])
+def test_parse_variants_rejects(text):
+    with pytest.raises(argparse.ArgumentTypeError):
+        bench.parse_variants(text)
+
+
+def test_parallel_needs_two_jobs():
+    with pytest.raises(SystemExit):
+        bench.main(["--generate-only", "--variants", "parallel", "--jobs", "1"])

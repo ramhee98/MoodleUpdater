@@ -78,6 +78,7 @@
     - `requirements.py` - Checks PHP, database and Moodle versions against the target's environment.xml
     - `rollback.py` - Opt-in rollback of an earlier run's code and database
     - `db_tuning.py` - Optional temporary database server tuning for the rollback import
+    - `parallel_import.py` - Load a single-file dump over several connections, one table each (benchmark only so far)
     - `run_records.py` - Run records that tie a run's backup and dump together
     - `service_manager.py` - Web server and database service management
     - `steps.py` - Runs update steps (also in parallel) and records failures
@@ -366,7 +367,7 @@ sudo python3 moodle_updater.py --rollback --non-interactive --rollback-run lates
 - **If it fails**: when copying or swapping the code fails, the current code stays in place and the database is not touched. When loading the dump fails after the old tables were dropped, the webserver is **left stopped** and the log shows the command to load the safety dump.
 - **Undo**: the summary logs the commands to move the replaced code back and to load the safety dump.
 - `moodledata` is not restored, also not from a full backup. Self-update never runs during a rollback.
-- **Is `rollback_tune_db` worth it here?** `sudo python3 tools/benchmark_import.py` generates a 1 GB mock dump (Moodle-like tables, mariadb-dump format) and loads it into a scratch database `moodle_import_bench`, once untuned and once with the same tuning `--rollback` applies, then reports the speedup. It never touches the Moodle database and puts every setting back after each run. Options: `--runs 2` (alternate more runs), `--memory` (also buffer pool and redo log), `--size 10G` (a dump closer to a real Moodle database; generating it takes a few minutes, so keep it with `--dump`/`--keep-dump` and reuse it), `--drop-caches`, `--dump <file>` with `--keep-dump` to reuse a dump. The tuning affects the whole database server while it runs, so use a quiet time.
+- **Is `rollback_tune_db` worth it here?** `sudo python3 tools/benchmark_import.py` generates a 1 GB mock dump (Moodle-like tables, mariadb-dump format) and loads it into a scratch database `moodle_import_bench`, once untuned and once with the same tuning `--rollback` applies, then reports the speedup. It never touches the Moodle database and puts every setting back after each run. Options: `--runs 2` (alternate more runs), `--memory` (also buffer pool and redo log), `--variants tuned,parallel --jobs 4` (also load the dump over 4 connections, one table each; speedups are against the first variant), `--size 10G` (a dump closer to a real Moodle database; generating it takes a few minutes, so keep it with `--dump`/`--keep-dump` and reuse it), `--drop-caches`, `--dump <file>` with `--keep-dump` to reuse a dump. The tuning affects the whole database server while it runs, so use a quiet time.
 
 ## Multithreading Efficiency
 

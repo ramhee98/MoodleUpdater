@@ -1,4 +1,7 @@
-"""Load a single-file SQL dump over several connections, one table at a time each.
+"""Load a single-file SQL dump over one or several connections, with progress in the log.
+
+load_dump_single() sends the whole file over one connection, as the client would
+read it. load_dump() spreads it over several connections, one table at a time each.
 
 A mariadb-dump/mysqldump file is a header (session settings, CREATE DATABASE/USE),
 then one block per table that starts with a "-- Table structure for table" comment
@@ -28,6 +31,12 @@ DEFAULT_JOBS = 4
 MAX_JOBS = 32
 PROGRESS_SECONDS = 60
 POLL = 0.5
+
+
+def _progress(sent, total, start, detail=""):
+    percent = 100 * sent / total if total else 100
+    logging.info(f"  sent {sent / 2**30:.1f} of {total / 2**30:.1f} GB ({percent:.0f}%), "
+                 f"{(time.monotonic() - start) / 60:.0f} min so far{detail}")
 
 
 def parse_jobs(value):
@@ -120,6 +129,36 @@ class _Connection:
             self.process.kill()
         self.close_input()
         self.process.wait()
+
+
+def load_dump_single(path, command, env):
+    """Send the whole dump at path over one connection started as command, logging
+    progress every PROGRESS_SECONDS. Returns None on success, else the client's error
+    output (not sanitized). Raises OSError if the dump cannot be read or the client
+    cannot be started."""
+    with open(path, "rb") as f:
+        total = f.seek(0, 2)
+        f.seek(0)
+        connection = _Connection(command, env)
+        try:
+            sent, started = 0, time.monotonic()
+            last = started
+            try:
+                while True:
+                    data = f.read(CHUNK)
+                    if not data:
+                        break
+                    connection.send(data)
+                    sent += len(data)
+                    if time.monotonic() - last >= PROGRESS_SECONDS:
+                        last = time.monotonic()
+                        _progress(sent, total, started)
+            except BrokenPipeError:
+                pass  # it exited: error() says why
+            connection.close_input()
+            return connection.error()
+        finally:
+            connection.kill()  # only if still running, e.g. after Ctrl+C
 
 
 def load_dump(path, command, env, jobs):
@@ -215,7 +254,7 @@ def load_dump(path, command, env, jobs):
         for thread in [scan, *workers]:
             thread.start()
 
-        last = time.monotonic()
+        started = last = time.monotonic()
         while any(t.is_alive() for t in workers):
             time.sleep(POLL)
             # A client that exits with an error stops everything at once.
@@ -226,8 +265,7 @@ def load_dump(path, command, env, jobs):
             if time.monotonic() - last >= PROGRESS_SECONDS:
                 last = time.monotonic()
                 with lock:
-                    logging.info(f"  sent {counts['sent'] / 2**30:.1f} of {total / 2**30:.1f} GB "
-                                 f"({counts['tables']} table(s) so far)")
+                    _progress(counts["sent"], total, started, f", {counts['tables']} table(s) found")
         scan.join()
 
         if not stop.is_set():

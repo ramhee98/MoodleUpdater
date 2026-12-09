@@ -6,7 +6,8 @@ import threading
 
 import pytest
 
-from modules.parallel_import import load_dump, parse_jobs, scan_dump
+from modules import parallel_import
+from modules.parallel_import import load_dump, load_dump_single, parse_jobs, scan_dump
 from tools.benchmark_import import generate_dump
 
 HEADER = "/*!40101 SET NAMES utf8mb4 */;\n-- Current Database: `moodle`\nUSE `moodle`;\n"
@@ -191,3 +192,47 @@ def test_missing_client_is_reported(dump):
                                          ("0", None), ("33", None), ("four", None), ("2.5", None)])
 def test_parse_jobs(value, jobs):
     assert parse_jobs(value) == jobs
+
+
+# --- one connection (rollback_import_jobs = 1) ------------------------------------------
+
+def test_single_connection_sends_the_whole_file(dump, client):
+    command, out = client
+    assert load_dump_single(dump, command(), dict(os.environ)) is None
+    assert outputs(out) == [dump.read_text()]
+
+
+def test_single_connection_reports_the_error(tmp_path, client):
+    command, _ = client
+    path = tmp_path / "bad.sql"
+    path.write_text(HEADER + "FAIL;\n")
+    assert load_dump_single(path, command(), dict(os.environ)) == "ERROR 1064 (42000) at line 9: boom"
+
+
+def test_single_connection_refused_login_returns_quickly(tmp_path, client):
+    command, _ = client
+    path = tmp_path / "big.sql"
+    generate_dump(path, 8 * 1024 * 1024)
+    result = []
+    thread = threading.Thread(target=lambda: result.append(
+        load_dump_single(path, command("refuse"), dict(os.environ))), daemon=True)
+    thread.start()
+    thread.join(timeout=60)
+    assert not thread.is_alive(), "load_dump_single hung after the client exited"
+    assert result == ["ERROR 1045 (28000): Access denied"]
+
+
+@pytest.mark.parametrize("loader", ["single", "parallel"])
+def test_progress_is_logged(dump, client, monkeypatch, caplog, loader):
+    command, _ = client
+    monkeypatch.setattr(parallel_import, "PROGRESS_SECONDS", 0)
+    monkeypatch.setattr(parallel_import, "CHUNK", 64)  # several chunks even for the small dump
+    with caplog.at_level("INFO"):
+        if loader == "single":
+            assert load_dump_single(dump, command(), dict(os.environ)) is None
+        else:
+            assert load_dump(dump, command(), dict(os.environ), jobs=2) is None
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("  sent ")]
+    assert lines and all("GB (" in line and "min so far" in line for line in lines)
+    if loader == "single":
+        assert lines[-1].startswith("  sent 0.0 of 0.0 GB (100%)")

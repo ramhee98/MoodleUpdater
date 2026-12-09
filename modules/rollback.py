@@ -15,7 +15,7 @@ import time
 
 from modules.db_tools import db_host_args, resolve_db_tool, sanitize_db_output
 from modules.moodle_version import MoodleVersionChecker
-from modules.parallel_import import load_dump
+from modules.parallel_import import load_dump, load_dump_single
 from modules.run_records import load_run_records
 
 # Written by mysqldump/mariadb-dump as the last line of a complete dump.
@@ -281,9 +281,7 @@ class Rollback:
             if self.import_jobs > 1:
                 error = load_dump(dump, self._command(*client), self._env(), self.import_jobs)
             else:
-                with open(dump) as source:
-                    result = self._mysql(*client, stdin=source)
-                error = result.stderr if result.returncode != 0 else None
+                error = load_dump_single(dump, self._command(*client), self._env())
         except OSError as e:
             logging.error(f"Could not read {dump}: {e}")
             return False

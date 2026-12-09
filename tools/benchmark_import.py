@@ -38,7 +38,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 
 from modules.db_tools import db_host_args, resolve_db_tool, sanitize_db_output  # noqa: E402
 from modules.db_tuning import GIB, MIB, ImportTuning  # noqa: E402
-from modules.parallel_import import load_dump  # noqa: E402
+from modules.parallel_import import load_dump, load_dump_single  # noqa: E402
 
 STATEMENT_BYTES = 1_000_000  # mariadb-dump's default net_buffer_length is about 1 MB
 BENCH_DB_RE = re.compile(r"^[A-Za-z0-9_]+_bench$")
@@ -266,12 +266,11 @@ class Server:
         """Load the dump like --rollback does (over jobs connections if more than one).
         Returns the seconds it took."""
         start = time.monotonic()
+        command = self.command("--max_allowed_packet=1G", dbname)
         if jobs > 1:
-            error = load_dump(dump, self.command("--max_allowed_packet=1G", dbname), self.env, jobs)
+            error = load_dump(dump, command, self.env, jobs)
         else:
-            with open(dump) as source:
-                result = self.run("--max_allowed_packet=1G", dbname, stdin=source)
-            error = result.stderr if result.returncode != 0 else None
+            error = load_dump_single(dump, command, self.env)
         seconds = time.monotonic() - start
         if error is not None:
             raise RuntimeError(f"loading the dump failed: {sanitize_db_output(error, None)}")

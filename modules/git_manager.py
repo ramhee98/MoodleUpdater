@@ -1,4 +1,5 @@
 import os
+import pwd as passwd
 import sys
 import subprocess
 import logging
@@ -25,16 +26,42 @@ def git_stdin(non_interactive):
     return subprocess.DEVNULL if non_interactive else None
 
 
+def checkout_owner(path):
+    """The passwd entry of the user owning the checkout at path when root runs it and
+    that user is not root, else None. Raises KeyError if the owner has no account.
+
+    Self-update then runs git as that user: files git writes stay theirs (as root
+    they became root's, and the owner could no longer edit or pull), and their git
+    hooks and config never run with root's rights."""
+    if os.geteuid() != 0:
+        return None
+    try:
+        uid = os.stat(os.path.join(path, '.git')).st_uid
+    except OSError:
+        return None
+    return None if uid == 0 else passwd.getpwuid(uid)
+
+
+def _as_user(owner, env=None):
+    """subprocess.run arguments that run the command as owner (a passwd entry), or {}."""
+    if owner is None:
+        return {}
+    env = dict(env if env is not None else os.environ)
+    env.update(HOME=owner.pw_dir, USER=owner.pw_name, LOGNAME=owner.pw_name)
+    return {"user": owner.pw_uid, "group": owner.pw_gid,
+            "extra_groups": os.getgrouplist(owner.pw_name, owner.pw_gid), "env": env}
+
+
 class GitManager:
     """Handles Git operations such as fetching commit details and self-updating the script."""
 
     @staticmethod
-    def get_commit_details(commit_hash, pwd):
+    def get_commit_details(commit_hash, pwd, owner=None):
         """Retrieve commit details (time, author, summary) for a given commit hash."""
         try:
             result = subprocess.run(
                 ['git', '-C', pwd, 'show', '-s', '--format=%ci|%an|%s', commit_hash],
-                capture_output=True, text=True, check=True
+                capture_output=True, text=True, check=True, **_as_user(owner)
             )
             # Use maxsplit=2 so a commit summary containing literal '|' is
             # preserved intact rather than truncated or causing the length
@@ -57,12 +84,14 @@ class GitManager:
         return "Unknown", "Unknown", "Unknown"
 
     @staticmethod
-    def _git(pwd, *args, non_interactive=False):
-        """Run a git command in pwd. Returns its stripped stdout, or None (after
-        logging the error) if it failed."""
+    def _git(pwd, *args, non_interactive=False, owner=None):
+        """Run a git command in pwd (as owner, a passwd entry, if given). Returns its
+        stripped stdout, or None (after logging the error) if it failed."""
+        env = git_environment(non_interactive)
         try:
             result = subprocess.run(['git', '-C', pwd, *args], capture_output=True, text=True, check=True,
-                                    env=git_environment(non_interactive), stdin=git_stdin(non_interactive))
+                                    stdin=git_stdin(non_interactive), cwd=pwd,
+                                    **({"env": env} | _as_user(owner, env)))
         except subprocess.CalledProcessError as e:
             logging.error(f"git {' '.join(args)} failed: {e.stderr.strip()}")
             return None
@@ -81,22 +110,29 @@ class GitManager:
             if not os.path.exists(git_dir):
                 logging.warning("Not a Git repository. Skipping self-update.")
                 return
+            try:
+                owner = checkout_owner(pwd)
+            except KeyError:
+                logging.warning(f"{pwd} is owned by a user id without an account. Skipping self-update.")
+                return
+            if owner:
+                logging.info(f"Running git as {owner.pw_name}, the owner of {pwd}, so pulled files stay theirs.")
 
-            current_branch = GitManager._git(pwd, 'rev-parse', '--abbrev-ref', 'HEAD')
-            current_commit = GitManager._git(pwd, 'rev-parse', 'HEAD')
+            current_branch = GitManager._git(pwd, 'rev-parse', '--abbrev-ref', 'HEAD', owner=owner)
+            current_commit = GitManager._git(pwd, 'rev-parse', 'HEAD', owner=owner)
             if current_branch is None or current_commit is None:
                 logging.info("Continuing with the current version.")
                 return
             logging.info(f"Current branch: {current_branch}")
 
-            current_commit_time, current_commit_author, current_commit_summary = GitManager.get_commit_details(current_commit, pwd)
+            current_commit_time, current_commit_author, current_commit_summary = GitManager.get_commit_details(current_commit, pwd, owner)
             logging.info(f"Current commit: {current_commit}")
             logging.info(f"Commit time: {current_commit_time}")
             logging.info(f"Author: {current_commit_author}")
             logging.info(f"Summary: {current_commit_summary}")
 
             # Check for uncommitted changes
-            status = GitManager._git(pwd, 'status', '--porcelain')
+            status = GitManager._git(pwd, 'status', '--porcelain', owner=owner)
             if status is None:
                 logging.info("Continuing with the current version.")
                 return
@@ -107,20 +143,20 @@ class GitManager:
 
             # Pull the latest changes from the remote repository to update the script.
             logging.info("Checking for updates...")
-            if GitManager._git(pwd, 'pull', '--rebase', non_interactive=non_interactive) is None:
+            if GitManager._git(pwd, 'pull', '--rebase', non_interactive=non_interactive, owner=owner) is None:
                 logging.info("Continuing with the current version.")
                 ConfigManager.check_config_differences(CONFIG_PATH, CONFIG_TEMPLATE_PATH)
                 return
 
             # Compare commits rather than parsing git's (localized) output: matching
             # "Already up to date." failed under other locales and caused a restart loop.
-            updated_commit = GitManager._git(pwd, 'rev-parse', 'HEAD')
+            updated_commit = GitManager._git(pwd, 'rev-parse', 'HEAD', owner=owner)
             if updated_commit is None or updated_commit == current_commit:
                 logging.info("The script is already up to date.")
                 ConfigManager.check_config_differences(CONFIG_PATH, CONFIG_TEMPLATE_PATH)
                 return
 
-            updated_commit_time, updated_commit_author, updated_commit_summary = GitManager.get_commit_details(updated_commit, pwd)
+            updated_commit_time, updated_commit_author, updated_commit_summary = GitManager.get_commit_details(updated_commit, pwd, owner)
 
             logging.info(f"Updated from commit {current_commit} to commit {updated_commit} on branch {current_branch}")
             logging.info("Old commit details:")

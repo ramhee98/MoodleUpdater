@@ -15,6 +15,7 @@ import time
 
 from modules.db_tools import db_host_args, resolve_db_tool, sanitize_db_output
 from modules.moodle_version import MoodleVersionChecker
+from modules.parallel_import import load_dump
 from modules.run_records import load_run_records
 
 # Written by mysqldump/mariadb-dump as the last line of a complete dump.
@@ -152,12 +153,14 @@ class Rollback:
     """Restores code and/or database. Each step returns True on success and logs
     what it did; paths needed to undo the rollback end up in the attributes."""
 
-    def __init__(self, path, moodle, dry_run=False, db=None):
+    def __init__(self, path, moodle, dry_run=False, db=None, import_jobs=1):
         self.path = path
         self.moodle = moodle
         self.dry_run = dry_run
         # (dbname, dbuser, dbpass, dbhost), or None when the database is not restored
         self.db = db
+        # Connections that load the dump, one table each (rollback_import_jobs)
+        self.import_jobs = import_jobs
         self.timestamp = time.strftime('%Y-%m-%d-%H-%M-%S')
         # Where the replaced code was moved (None until restore_code() succeeds)
         self.aside_path = None
@@ -216,11 +219,16 @@ class Rollback:
         logging.info(f"Code restored from {source_root}." + (f" The replaced code is kept at {aside}." if moved else ""))
         return True
 
+    def _command(self, *args):
+        _, dbuser, _, dbhost = self.db
+        return [resolve_db_tool('mariadb', 'mysql'), '-u', dbuser, *db_host_args(dbhost), *args]
+
+    def _env(self):
+        # The password goes through the environment, never argv (visible to every local user in ps).
+        return {**os.environ, 'MYSQL_PWD': self.db[2]}
+
     def _mysql(self, *args, **kwargs):
-        dbname, dbuser, dbpass, dbhost = self.db
-        command = [resolve_db_tool('mariadb', 'mysql'), '-u', dbuser, *db_host_args(dbhost), *args]
-        return subprocess.run(command, capture_output=True, text=True, env={**os.environ, 'MYSQL_PWD': dbpass},
-                              **kwargs)
+        return subprocess.run(self._command(*args), capture_output=True, text=True, env=self._env(), **kwargs)
 
     def _tables(self):
         """[(name, type)] of everything in the database, or None on error."""
@@ -242,9 +250,10 @@ class Rollback:
         needs no extra privileges and keeps its character set and grants), then load
         the dump."""
         dbname, _, dbpass, _ = self.db
+        over = f" over up to {self.import_jobs} connections" if self.import_jobs > 1 else ""
         if self.dry_run:
             logging.info(f"[Dry Run] Would drop all tables and views in database {dbname}")
-            logging.info(f"[Dry Run] Would load {dump} into {dbname}")
+            logging.info(f"[Dry Run] Would load {dump} into {dbname}{over}")
             return True
 
         tables = self._tables()
@@ -264,17 +273,22 @@ class Rollback:
             logging.error(f"Dropping the tables failed: {sanitize_db_output(result.stderr, dbpass)}")
             return False
 
-        logging.info(f"Loading {dump} into {dbname} (this can take a while)...")
+        logging.info(f"Loading {dump} into {dbname}{over} (this can take a while)...")
         start = time.time()
+        # The client buffer only grows as needed; the server's own limit still applies.
+        client = ('--max_allowed_packet=1G', dbname)
         try:
-            with open(dump) as source:
-                # The client buffer only grows as needed; the server's own limit still applies.
-                result = self._mysql('--max_allowed_packet=1G', dbname, stdin=source)
+            if self.import_jobs > 1:
+                error = load_dump(dump, self._command(*client), self._env(), self.import_jobs)
+            else:
+                with open(dump) as source:
+                    result = self._mysql(*client, stdin=source)
+                error = result.stderr if result.returncode != 0 else None
         except OSError as e:
             logging.error(f"Could not read {dump}: {e}")
             return False
-        if result.returncode != 0:
-            logging.error(f"Loading the dump failed: {sanitize_db_output(result.stderr, dbpass)}")
+        if error is not None:
+            logging.error(f"Loading the dump failed: {sanitize_db_output(error, dbpass)}")
             return False
         logging.info(f"Database restored from {dump} in {int(time.time() - start)} seconds.")
         return True

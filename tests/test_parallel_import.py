@@ -6,7 +6,7 @@ import threading
 
 import pytest
 
-from modules.parallel_import import load_dump, scan_dump
+from modules.parallel_import import load_dump, parse_jobs, scan_dump
 from tools.benchmark_import import generate_dump
 
 HEADER = "/*!40101 SET NAMES utf8mb4 */;\n-- Current Database: `moodle`\nUSE `moodle`;\n"
@@ -110,7 +110,8 @@ def test_every_table_goes_to_exactly_one_connection_after_the_header(dump, clien
     command, out = client
     assert load_dump(dump, command(), dict(os.environ), jobs=3) is None
     sent = outputs(out)
-    assert len(sent) == 4  # three workers, then one connection for the trailer
+    # Up to three workers (one may take several tables), then one connection for the trailer.
+    assert 2 <= len(sent) <= 4
     assert all(text.startswith(HEADER) for text in sent)
     for name in ("t1", "t2", "t3"):
         assert sum(text.count(f"-- Table structure for table `{name}`") for text in sent) == 1
@@ -164,3 +165,29 @@ def test_failure_mid_stream_stops_the_other_connections(tmp_path, client):
     thread.join(timeout=60)
     assert not thread.is_alive(), "load_dump hung after one client failed"
     assert result == ["ERROR 1064 (42000) at line 9: early"]
+
+
+def test_no_idle_connections(tmp_path, client):
+    command, out = client
+    path = tmp_path / "one.sql"
+    path.write_text(HEADER + table("t1"))
+    assert load_dump(path, command(), dict(os.environ), jobs=8) is None
+    assert len(outputs(out)) == 1
+
+
+def test_dump_without_tables_uses_one_connection(tmp_path, client):
+    command, out = client
+    path = tmp_path / "plain.sql"
+    path.write_text("USE `moodle`;\nCREATE TABLE a (id int);\n-- Dump completed\n")
+    assert load_dump(path, command(), dict(os.environ), jobs=4) is None
+    assert outputs(out) == [path.read_text()]
+
+
+def test_missing_client_is_reported(dump):
+    assert "could not start" in load_dump(dump, ["/nonexistent/mariadb"], dict(os.environ), jobs=2)
+
+
+@pytest.mark.parametrize("value, jobs", [("", 4), (None, 4), (" 8 ", 8), ("1", 1), ("32", 32),
+                                         ("0", None), ("33", None), ("four", None), ("2.5", None)])
+def test_parse_jobs(value, jobs):
+    assert parse_jobs(value) == jobs

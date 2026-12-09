@@ -24,8 +24,18 @@ UNIT_MARKERS = (b"-- Table structure for table ", b"-- Temporary table structure
 TRAILER_MARKERS = (b"-- Final view structure for view ", b"-- Dumping routines", b"-- Dumping events",
                    b"-- Current Database: ")
 CHUNK = 1024 * 1024
+DEFAULT_JOBS = 4
+MAX_JOBS = 32
 PROGRESS_SECONDS = 60
 POLL = 0.5
+
+
+def parse_jobs(value):
+    """Connections from the rollback_import_jobs setting (empty: the default), or None if invalid."""
+    value = (value or "").strip()
+    if not value:
+        return DEFAULT_JOBS
+    return int(value) if value.isdigit() and 1 <= int(value) <= MAX_JOBS else None
 
 
 def _unit_name(line):
@@ -161,7 +171,22 @@ def load_dump(path, command, env, jobs):
         with lock:
             counts["sent"] += size
 
-    def worker(connection):
+    def connect():
+        """A new connection that got the header, or None if the client could not start."""
+        try:
+            connection = _Connection(command, env)
+        except OSError as e:
+            problems.append(f"could not start {command[0]}: {e}")
+            stop.set()
+            return None
+        with lock:
+            connections.append(connection)
+        connection.send(header)  # BrokenPipeError if it exited at once, e.g. a refused login
+        return connection
+
+    def worker():
+        # Connects on its first table, so a dump with fewer tables than jobs opens no idle connections.
+        connection = None
         try:
             with open(path, "rb") as f:
                 while not stop.is_set():
@@ -171,6 +196,10 @@ def load_dump(path, command, env, jobs):
                         continue
                     if item is None:
                         return
+                    if connection is None:
+                        connection = connect()
+                        if connection is None:
+                            return
                     start, end, _ = item
                     connection.copy(f, start, end, stop, sent)
         except BrokenPipeError:
@@ -181,14 +210,7 @@ def load_dump(path, command, env, jobs):
 
     connections = []
     try:
-        for _ in range(jobs):
-            connection = _Connection(command, env)
-            connections.append(connection)
-            try:
-                connection.send(header)
-            except BrokenPipeError:  # e.g. a refused login
-                return connection.error() or "the database client exited at once"
-        workers = [threading.Thread(target=worker, args=(c,), daemon=True) for c in connections]
+        workers = [threading.Thread(target=worker, daemon=True) for _ in range(jobs)]
         scan = threading.Thread(target=scanner, daemon=True)
         for thread in [scan, *workers]:
             thread.start()
@@ -197,7 +219,9 @@ def load_dump(path, command, env, jobs):
         while any(t.is_alive() for t in workers):
             time.sleep(POLL)
             # A client that exits with an error stops everything at once.
-            if any(c.process.poll() not in (None, 0) for c in connections):
+            with lock:
+                current = list(connections)
+            if any(c.process.poll() not in (None, 0) for c in current):
                 stop.set()
             if time.monotonic() - last >= PROGRESS_SECONDS:
                 last = time.monotonic()
@@ -207,25 +231,27 @@ def load_dump(path, command, env, jobs):
         scan.join()
 
         if not stop.is_set():
+            used = len(connections)
             for connection in connections:
                 connection.close_input()  # each one finishes what it was sent
             errors = [e for e in (c.error() for c in connections) if e]
             if errors:
                 return errors[0]
             if trailer and trailer[0][1] > trailer[0][0]:
-                connection = _Connection(command, env)
-                connections.append(connection)
                 with open(path, "rb") as f:
                     try:
-                        connection.send(header)
-                        connection.copy(f, *trailer[0])
+                        if connect() is None:
+                            return problems[0]
+                        connections[-1].copy(f, *trailer[0])
                     except BrokenPipeError:
-                        pass
-                connection.close_input()
-                error = connection.error()
+                        pass  # it exited: error() says why
+                last = connections[-1]  # connect() adds it before sending the header
+                last.close_input()
+                error = last.error()
                 if error:
                     return error
-            logging.info(f"Loaded {counts['tables']} table(s) over {jobs} connection(s).")
+            if counts["tables"]:
+                logging.info(f"Loaded {counts['tables']} table(s) over {used} connection(s).")
             return None
 
         # A failure: report the client that failed by itself, not the ones killed below.

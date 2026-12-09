@@ -21,6 +21,8 @@ from modules.moodle_version import MoodleVersionChecker
 from modules.requirements import (branch_version, check_requirements, get_db_server_version, get_php_version,
                                   parse_environment)
 from modules.db_tuning import ImportTuning, parse_memory_mode
+from modules.parallel_import import MAX_JOBS
+from modules.parallel_import import parse_jobs as parse_import_jobs
 from modules.rollback import (Rollback, code_root_of_backup, describe_record, eligible_records, select_record,
                               validate_code_backup, validate_dump)
 from modules.run_records import write_run_record
@@ -395,6 +397,12 @@ def run_rollback(args, setup, pwd):
             dbpass = ensure_db_connection(dbname, dbuser, dbpass, non_interactive, dbhost)
         db = (dbname, dbuser, dbpass, dbhost)
     safety_dump = bool(db) and not args.rollback_no_safety_dump
+    import_jobs = 1
+    if db:
+        import_jobs = parse_import_jobs(config.get('settings', 'rollback_import_jobs', fallback=''))
+        if import_jobs is None:
+            logging.error(f"rollback_import_jobs must be a whole number from 1 to {MAX_JOBS}. Nothing was changed.")
+            return 1
     tuning = None
     if db and ConfigManager.get_bool(config, 'settings', 'rollback_tune_db', fallback=False):
         memory_mode = parse_memory_mode(config.get('settings', 'rollback_tune_db_memory', fallback='ask'))
@@ -457,6 +465,8 @@ def run_rollback(args, setup, pwd):
     if db:
         logging.info(f"  - replace ALL data in database '{db[0]}' with {dump_file}")
         logging.info("    (everything written since that dump is lost: grades, submissions, logins)")
+        if import_jobs > 1:
+            logging.info(f"    loading it over up to {import_jobs} connections, one table each (rollback_import_jobs)")
     if tuning:
         logging.info("  - temporarily tune the database server for the import (rollback_tune_db); this affects "
                      "the whole server, not only this database, and is put back afterwards")
@@ -480,7 +490,7 @@ def run_rollback(args, setup, pwd):
         _instance_lock = acquire_instance_lock(full_path)  # noqa: F841 (held until exit)
 
     start_time = time.time()
-    rollback = Rollback(path, moodle, dry_run, db)
+    rollback = Rollback(path, moodle, dry_run, db, import_jobs)
     if safety_dump:
         if not backup_manager.db_dump(*db[:3], False, db_dump_path, db[3], label="before_rollback"):
             logging.error("The safety dump failed. Nothing was changed.")

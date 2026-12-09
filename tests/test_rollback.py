@@ -488,3 +488,75 @@ def test_invalid_memory_mode_changes_nothing(updated_site):
     assert result.returncode == 1
     assert "rollback_tune_db_memory must be ask, True or False" in _out(result)
     assert site.calls("mariadb-dump") == [] and site.calls("systemctl") == []
+
+
+# --- loading over several connections (rollback_import_jobs) ------------------------------
+
+def _dump_with_tables(site, count=3):
+    """Give the run's dump table markers, as a real mariadb-dump writes them."""
+    (record,) = load_run_records(site.backups, "moodle")
+    with open(record["dump_file"]) as f:
+        lines = f.read().splitlines()
+    tables = []
+    for i in range(count):
+        tables += ["--", f"-- Table structure for table `mdl_t{i}`", "--",
+                   f"CREATE TABLE `mdl_t{i}` (id int);", f"INSERT INTO `mdl_t{i}` VALUES (1);"]
+    with open(record["dump_file"], "w") as f:
+        f.write("\n".join(lines[:-1] + tables + lines[-1:]) + "\n")
+    return site
+
+
+def test_dump_loads_over_several_connections_by_default(updated_site):
+    site = _dump_with_tables(updated_site)
+    result = site.run(*ROLLBACK)
+    out = _out(result)
+    assert result.returncode == 0, out
+    assert site.live_version() == OLD_VERSION
+    imports = site.calls("mariadb-import")
+    assert 1 <= len(imports) <= 3  # one table each; a connection may take several
+    assert all(call == ["mariadb-import", "moodle"] for call in imports)
+    assert "over up to 4 connections" in out
+    assert "Loaded 3 table(s) over" in out and "Database restored from" in out
+
+
+def test_import_jobs_one_loads_over_one_connection(updated_site):
+    site = _dump_with_tables(updated_site)
+    site.write_config(allow_rollback="True", rollback_import_jobs="1")
+    result = site.run(*ROLLBACK)
+    out = _out(result)
+    assert result.returncode == 0, out
+    assert len(site.calls("mariadb-import")) == 1
+    assert "connections" not in out
+
+
+@pytest.mark.parametrize("value", ["0", "33", "many", "-1"])
+def test_invalid_import_jobs_changes_nothing(updated_site, value):
+    site = updated_site
+    site.write_config(allow_rollback="True", rollback_import_jobs=value)
+    result = site.run(*ROLLBACK)
+    assert result.returncode == 1
+    assert "rollback_import_jobs must be a whole number from 1 to 32. Nothing was changed." in _out(result)
+    assert site.live_version() == NEW_VERSION
+    assert site.calls("systemctl") == [] and site.calls("mariadb-dump") == []
+
+
+def test_code_only_ignores_invalid_import_jobs(updated_site):
+    site = updated_site
+    site.write_config(allow_rollback="True", rollback_import_jobs="many")
+    result = site.run(*ROLLBACK, "--rollback-code-only")
+    assert result.returncode == 0, _out(result)
+
+
+def test_failed_parallel_import_keeps_webserver_stopped(updated_site):
+    site = _dump_with_tables(updated_site)
+    result = site.run(*ROLLBACK, FAKE_IMPORT_RC=1)
+    out = _out(result)
+    assert result.returncode == 1
+    assert "Loading the dump failed: ERROR 2006: MySQL server has gone away" in out
+    assert [c[1] for c in site.calls("systemctl")] == ["stop"]
+    assert "left stopped" in out
+
+
+def test_dry_run_names_the_connections(updated_site):
+    result = updated_site.run(*ROLLBACK, "--dry-run")
+    assert "[Dry Run] Would load" in _out(result) and "over up to 4 connections" in _out(result)

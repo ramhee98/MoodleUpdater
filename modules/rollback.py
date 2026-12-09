@@ -16,6 +16,7 @@ import time
 from modules.db_tools import db_host_args, resolve_db_tool, sanitize_db_output
 from modules.moodle_version import MoodleVersionChecker
 from modules.db_tuning import LOCAL_HOSTS
+from modules.late_tables import set_next_ids_sql
 from modules.parallel_import import index_sort_warning, load_dump, load_dump_single
 from modules.run_records import load_run_records
 
@@ -247,6 +248,48 @@ class Rollback:
             if name:
                 tables.append((name, kind))
         return tables
+
+    def set_next_ids(self, ids):
+        """Make each late table continue after the ids of its rows still to be loaded,
+        so rows the live site writes never collide with them."""
+        dbname, _, dbpass, _ = self.db
+        if self.dry_run:
+            logging.info(f"[Dry Run] Would set the next ids of {', '.join(sorted(ids))}")
+            return True
+        result = self._mysql('-N', '-B', dbname, '-e', set_next_ids_sql(ids), stdin=subprocess.DEVNULL)
+        if result.returncode != 0:
+            logging.error(f"Could not set the next ids of {', '.join(sorted(ids))}: "
+                          f"{sanitize_db_output(result.stderr, dbpass)}.")
+            return False
+        logging.info("Late tables continue after their old rows: "
+                     + ", ".join(f"{table} from id {n}" for table, n in sorted(ids.items())))
+        return True
+
+    def load_late(self, late_file, site_up=True):
+        """Load the rows of the late tables, normally while the site is up. Safe to
+        repeat: the late dump uses INSERT IGNORE."""
+        dbname, dbuser, dbpass, _ = self.db
+        resume = f"mariadb -u {dbuser} -p {dbname} < '{late_file}'"
+        when = "with the site up" if site_up else "before the site starts"
+        if self.dry_run:
+            logging.info(f"[Dry Run] Would load {late_file} into {dbname} {when}")
+            return True
+        logging.info(f"Loading the late tables from {late_file} ({os.path.getsize(late_file) / 1024 ** 3:.1f} GB) "
+                     f"{when}. This can take a while; if it is interrupted, resume with: {resume}")
+        start = time.time()
+        try:
+            error = load_dump_single(late_file, self._command('--max_allowed_packet=1G', dbname), self._env())
+        except OSError as e:
+            error = f"could not read {late_file}: {e}"
+        except KeyboardInterrupt:
+            logging.error(f"Loading the late tables was interrupted. Resume with: {resume}")
+            return False
+        if error is not None:
+            logging.error(f"Loading the late tables failed: {sanitize_db_output(error, dbpass)}. "
+                          f"Resume with: {resume}")
+            return False
+        logging.info(f"Late tables loaded in {int(time.time() - start)} seconds.")
+        return True
 
     def restore_database(self, dump):
         """Drop every table and view of the database (not the database itself: that

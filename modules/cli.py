@@ -71,6 +71,9 @@ def build_parser():
                           help="Restore only the database of the chosen run, not its code")
     rollback.add_argument("--rollback-no-safety-dump", action="store_true",
                           help="Do not dump the current database before replacing it (default: False)")
+    rollback.add_argument("--rollback-skip-late", action="store_true",
+                          help="Do not load the rows of the dump's late tables (dump_late_tables) after the site is "
+                               "back up: they stay empty (default: False)")
     return parser
 
 
@@ -79,7 +82,7 @@ UPDATE_OPTIONS = ("directory_backup", "db_dump", "git_clone", "moodle_cli_upgrad
                   "force_continue", "restart_webserver", "restart_database", "full_backup", "sync_submodules_off",
                   "restore_submodules", "restore_plugins", "restore_plugins_manual", "skip_requirements_check")
 ROLLBACK_OPTIONS = ("rollback_run", "rollback_backup", "rollback_dump", "rollback_code_only", "rollback_db_only",
-                    "rollback_no_safety_dump")
+                    "rollback_no_safety_dump", "rollback_skip_late")
 
 
 def _flag(name):

@@ -88,6 +88,24 @@ log("chown", *sys.argv[1:])
 sys.exit(1 if os.environ.get("FAKE_CHOWN_FAIL") else 0)
 ''',
     "mariadb-dump": '''
+if sys.argv[1:] == ["--help"]:
+    log("mariadb-dump-help")
+    if not os.environ.get("FAKE_DUMP_NO_IGNORE_TABLE_DATA"):
+        print("  --ignore-table-data=name  Do not dump the specified table data.")
+    sys.exit(0)
+if "--no-create-info" in sys.argv:
+    # The late dump: only the rows of the tables after the database name.
+    log("mariadb-dump-late", *sys.argv[1:])
+    tables = sys.argv[sys.argv.index("--insert-ignore") + 2:]
+    print("-- late data: " + ",".join(tables))
+    for table in tables:
+        print("INSERT IGNORE INTO `" + table + "` VALUES (1,'old row');")
+    code = rc("FAKE_LATE_DUMP_RC")
+    if code:
+        print("mariadb-dump: Lost connection during the late dump", file=sys.stderr)
+        sys.exit(code)
+    print("-- Dump completed on 2026-01-01  0:00:00")
+    sys.exit(0)
 log("mariadb-dump", *sys.argv[1:])
 print("-- MariaDB dump 10.19")
 print("CREATE DATABASE /*!32312 IF NOT EXISTS*/ `" + sys.argv[-1] + "`;")
@@ -146,6 +164,26 @@ if sql.startswith("SET GLOBAL "):
     if name not in os.environ.get("FAKE_SET_GLOBAL_IGNORED", "").split(","):
         state("global_" + name, value)
     sys.exit(0)
+if "information_schema.tables" in sql and "table_name IN" in sql:
+    log("mariadb-existing")
+    asked = [t.strip(" '") for t in sql.split("IN (", 1)[1].split(")", 1)[0].split(",")]
+    missing = os.environ.get("FAKE_LATE_MISSING", "").split(",")
+    print("\\n".join(t for t in asked if t not in missing))
+    sys.exit(0)
+if "COALESCE(MAX(id), 0) + 1" in sql:
+    log("mariadb-next-ids")
+    if rc("FAKE_NEXT_IDS_RC"):
+        print("ERROR 1146 (42S02): Table doesn't exist", file=sys.stderr)
+        sys.exit(rc("FAKE_NEXT_IDS_RC"))
+    names = [part.split("'")[1] for part in sql.split(" UNION ALL ")]
+    print("\\n".join(name + "\\t" + os.environ.get("FAKE_NEXT_ID", "1001") for name in names))
+    sys.exit(0)
+if sql.startswith("ALTER TABLE "):
+    log("mariadb-alter", sql)
+    if rc("FAKE_ALTER_RC"):
+        print("ERROR 1142 (42000): ALTER command denied", file=sys.stderr)
+        sys.exit(rc("FAKE_ALTER_RC"))
+    sys.exit(0)
 if "-e" in sys.argv and "table_type" in sys.argv[sys.argv.index("-e") + 1]:
     tables = state("db_tables")
     if tables != "none":
@@ -158,6 +196,13 @@ if "-e" not in sys.argv:
         log("mariadb-drop", sql)
         state("db_tables", "none")
         state("db_content", "")
+        sys.exit(0)
+    if sql.startswith("-- late data: "):
+        log("mariadb-late-import", sys.argv[-1], sql.splitlines()[0][len("-- late data: "):])
+        if rc("FAKE_LATE_IMPORT_RC"):
+            print("ERROR 2006: MySQL server has gone away", file=sys.stderr)
+            sys.exit(rc("FAKE_LATE_IMPORT_RC"))
+        state("late_content", sql.splitlines()[0])
         sys.exit(0)
     log("mariadb-import", sys.argv[-1])
     if rc("FAKE_IMPORT_RC"):

@@ -90,6 +90,10 @@ class SystemMonitor:
         stagnation_time = 0
         last_log_time = 0
         start_time = time.time()
+        # Several files (a dump and its late tables) are counted together.
+        files = list(dump_file) if isinstance(dump_file, (list, tuple)) else [dump_file]
+        if len(files) > 1:
+            dump_file = " + ".join(files)
         approximate_db_to_dump_ratio = 0.644  # Adjust this ratio based on database characteristics
         db_size_mb = self.get_database_size_mb(database, user, password, host)
         # Without a size estimate only absolute progress is reported.
@@ -100,8 +104,9 @@ class SystemMonitor:
             logging.info(f"Monitoring database dump progress: {dump_file} | Estimated size: unknown")
 
         while not self.stop_event.is_set():
-            if os.path.exists(dump_file):
-                current_size = os.path.getsize(dump_file)
+            existing = [path for path in files if os.path.exists(path)]
+            if existing:
+                current_size = sum(os.path.getsize(path) for path in existing)
                 now = time.time()
 
                 if current_size == last_size:

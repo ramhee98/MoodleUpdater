@@ -12,6 +12,9 @@ from modules.application_setup import ApplicationSetup
 from modules.config_manager import SEPARATOR
 from modules.db_tools import sanitize_db_output, db_host_args, resolve_db_tool
 from modules.git_manager import git_environment, git_stdin
+from modules.late_tables import (
+    existing_tables, ids_line, late_path, main_header, next_ids, supports_ignore_table_data,
+)
 from modules.moodle_version import MoodleVersionChecker
 from modules.run_records import load_run_records, record_points_to_something
 from modules.system_monitor import SystemMonitor
@@ -62,11 +65,12 @@ FULL_BACKUP_EXCLUDES = (
 _TIMESTAMP_RE = r"\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2}"
 
 
-def _unique_path(path):
-    """path, or path with a -1, -2, ... suffix before the extension if it exists."""
+def _unique_path(path, also=None):
+    """path, or path with a -1, -2, ... suffix before the extension if it exists (or,
+    with also, if the file also(path) names exists, such as a dump's .late.sql)."""
     base, ext = os.path.splitext(path)
     candidate, counter = path, 1
-    while os.path.lexists(candidate):
+    while os.path.lexists(candidate) or (also and os.path.lexists(also(candidate))):
         candidate = f"{base}-{counter}{ext}"
         counter += 1
     return candidate
@@ -90,6 +94,8 @@ class MoodleBackupManager:
         self.backup_folder = None
         # Dump file written in this run (None until it succeeds)
         self.dump_file = None
+        # Its late tables' rows (dump_late_tables), if any
+        self.late_dump_file = None
         # Staging directory holding the prepared clone until commit_clone() swaps it in
         self.staged_clone = None
         # Set when a failed swap could not put the previous code back
@@ -233,9 +239,29 @@ class MoodleBackupManager:
             removed += self._prune(self.folder_backup_path, pattern, keep, os.path.isdir, self.backup_folder)
         if self.dump_file and dbname:
             pattern = re.compile(rf"^{re.escape(dbname)}_({_TIMESTAMP_RE})(?:-(\d+))?\.sql$")
-            removed += self._prune(os.path.dirname(self.dump_file), pattern, keep, os.path.isfile, self.dump_file)
+            dumps = self._prune(os.path.dirname(self.dump_file), pattern, keep, os.path.isfile, self.dump_file)
+            removed += dumps + self._remove_late_companions(dumps)
         if removed:
             removed += self._prune_orphan_records(removed)
+        return removed
+
+    def _remove_late_companions(self, dumps):
+        """Remove the .late.sql files of removed dumps (dump_late_tables)."""
+        removed = []
+        for dump in dumps:
+            companion = late_path(dump)
+            if not os.path.isfile(companion) or os.path.islink(companion):
+                continue
+            if self.dry_run:
+                logging.info(f"[Dry Run] Would remove old backup {companion}")
+                removed.append(companion)
+                continue
+            try:
+                os.remove(companion)
+                logging.info(f"Removed old backup {companion}")
+                removed.append(companion)
+            except OSError as e:
+                logging.warning(f"Could not remove old backup {companion}: {e}")
         return removed
 
     def _prune_orphan_records(self, gone):
@@ -313,9 +339,12 @@ class MoodleBackupManager:
                 excludes += ['--exclude', prefix + pattern]
         return excludes
 
-    def db_dump(self, dbname, dbuser, dbpass, verbose, db_dump_path, dbhost=None, label=None):
+    def db_dump(self, dbname, dbuser, dbpass, verbose, db_dump_path, dbhost=None, label=None, late_tables=()):
         """Perform database dump using mysqldump with progress monitoring. Returns True on success.
-        label is appended to the file name (keep_backups never prunes labelled dumps)."""
+        label is appended to the file name (keep_backups never prunes labelled dumps).
+        late_tables (full names, dump_late_tables) are dumped at the same time to a
+        separate <dump>.late.sql that --rollback loads after the site is back up; the
+        main dump keeps only their structure (see modules/late_tables.py)."""
         start = time.time()
 
         timestamp = time.strftime('%Y-%m-%d-%H-%M-%S') + (f"_{label}" if label else "")
@@ -323,12 +352,14 @@ class MoodleBackupManager:
         # Written under a hidden temporary name and renamed once complete, so a
         # failed dump can neither look like a backup nor clobber an existing one.
         partial_file = os.path.join(db_dump_path, f".{dbname}_{timestamp}.partial.sql")
+        late_partial = os.path.join(db_dump_path, f".{dbname}_{timestamp}.late.partial.sql")
         # Pass the DB password via the MYSQL_PWD environment variable rather
         # than as a -p<pw> CLI argument: CLI args are visible in `ps` output
         # and shell history, env vars are not.
+        tool = resolve_db_tool('mariadb-dump', 'mysqldump')
+        connection = [tool, '-u', dbuser, *db_host_args(dbhost)]
         dump_args = [
-            resolve_db_tool('mariadb-dump', 'mysqldump'), '-u', dbuser, *db_host_args(dbhost),
-            '--single-transaction', '--skip-lock-tables',
+            *connection, '--single-transaction', '--skip-lock-tables',
             '--max_allowed_packet=100M', '--quick', '--databases', dbname
         ]
         dump_env = {**os.environ, 'MYSQL_PWD': dbpass}
@@ -336,55 +367,146 @@ class MoodleBackupManager:
         if verbose:
             dump_args.append('--verbose')
 
+        late = list(late_tables)
+        if late and not self.dry_run:
+            late = self._late_tables_to_split(tool, late, dbname, dbuser, dbpass, dbhost)
+        late_args = None
+        if late:
+            # The main dump keeps their structure: after a restore they exist (empty) and Moodle can log.
+            dump_args[-2:-2] = [f'--ignore-table-data={dbname}.{table}' for table in late]
+            late_args = [*connection, '--single-transaction', '--quick', '--max_allowed_packet=100M',
+                         '--no-create-info', '--skip-add-locks', '--skip-disable-keys', '--insert-ignore',
+                         dbname, *late]
+
         logging.info(f"Starting database dump for {dbname} to {dump_file}")
+        if late:
+            logging.info(f"At the same time, the rows of {', '.join(late)} go to {late_path(dump_file)}; "
+                         "a rollback loads them after the site is back up (dump_late_tables).")
 
         if self.dry_run:
             # No monitoring either: it would connect to the database.
             logging.info(f"[Dry Run] Would run: {' '.join(dump_args)} (with MYSQL_PWD set)")
+            if late:
+                logging.info(f"[Dry Run] Would run at the same time: {' '.join(late_args)} (with MYSQL_PWD set)")
             self.runtime_dump = 0
             return True
 
         # Initialize SystemMonitor
         monitor = SystemMonitor()
 
-        # Start monitoring during database dump
-        monitor.start_monitoring(partial_file, dbname, dbuser, dbpass, dbhost)
+        # Start monitoring during database dump (both files: together they are the database)
+        monitor.start_monitoring((partial_file, late_partial) if late else partial_file, dbname, dbuser, dbpass, dbhost)
 
-        created = completed = False
+        created = []
+        completed = False
         try:
             os.makedirs(db_dump_path, exist_ok=True)
             # The dump contains every user record and password hash: 0600. O_EXCL and
             # O_NOFOLLOW refuse to reuse or follow anything already at that name.
-            fd = os.open(partial_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-            created = True
-            os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "w") as dump:
-                result = subprocess.run(dump_args, stdout=dump, stderr=subprocess.PIPE, text=True, check=True, env=dump_env)
-            sanitized_stderr = sanitize_db_output(result.stderr, dbpass)
-            if sanitized_stderr:
-                logging.warning(f"mysqldump warning: {sanitized_stderr}")
-            dump_file = _unique_path(dump_file)
+            outputs = []
+            for path in [partial_file] + ([late_partial] if late else []):
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+                created.append(path)
+                os.fchmod(fd, 0o600)
+                outputs.append(os.fdopen(fd, "w"))
+            try:
+                if late:
+                    outputs[0].write(main_header(late, late_path(dump_file)))
+                    outputs[0].flush()
+                commands = [dump_args] + ([late_args] if late else [])
+                results = self._run_dumps(list(zip(commands, outputs, strict=True)), dump_env)
+            finally:
+                for out in outputs:
+                    out.close()
+            failed = [stderr for code, stderr in results if code != 0]
+            if failed:
+                logging.error(f"Database dump failed: {sanitize_db_output(failed[0], dbpass)}")
+                return False
+            for _, stderr in results:
+                sanitized_stderr = sanitize_db_output(stderr, dbpass)
+                if sanitized_stderr:
+                    logging.warning(f"mysqldump warning: {sanitized_stderr}")
+            if late:
+                # Read after both dumps: above every id in either file.
+                try:
+                    ids = next_ids(late, dbname, dbuser, dbpass, dbhost)
+                except RuntimeError as e:
+                    logging.error(f"Could not read the next ids of {', '.join(late)}: {e}")
+                    return False
+                with open(late_partial, "a") as out:
+                    out.write(ids_line(ids))
+            dump_file = _unique_path(dump_file, also=late_path if late else None)
             os.rename(partial_file, dump_file)
+            if late:
+                os.rename(late_partial, late_path(dump_file))
+                self.late_dump_file = late_path(dump_file)
             completed = True
             self.dump_file = dump_file
             logging.info(f"Database dump saved in {dump_file} - ({os.path.getsize(dump_file) / (1024 * 1024 * 1024):.2f} GB)")
+            if late:
+                logging.info(f"Late tables saved in {self.late_dump_file} - "
+                             f"({os.path.getsize(self.late_dump_file) / (1024 * 1024 * 1024):.2f} GB)")
         except OSError as error:
             logging.error(f"Database dump to {dump_file} failed: {error}")
-            return False
-        except subprocess.CalledProcessError as e:
-            logging.error(f"Database dump failed: {sanitize_db_output(e.stderr, dbpass)}")
             return False
         finally:
             # Stop monitoring
             monitor.stop_monitoring()
-            # Remove the incomplete dump we created (also on Ctrl-C), never a file
+            # Remove the incomplete dumps we created (also on Ctrl-C), never a file
             # that was already there.
-            if created and not completed and os.path.lexists(partial_file):
-                logging.warning(f"Removing incomplete dump file {partial_file}")
-                os.remove(partial_file)
+            if not completed:
+                for path in created:
+                    if os.path.lexists(path):
+                        logging.warning(f"Removing incomplete dump file {path}")
+                        os.remove(path)
 
         self.runtime_dump = int(time.time() - start)
         return True
+
+    @staticmethod
+    def _run_dumps(commands, env):
+        """Run the dump commands at the same time, each writing to its open file.
+        Returns [(returncode, stderr)]. When one fails the others are stopped: the
+        dump has failed anyway."""
+        processes = []
+        try:
+            for args, out in commands:
+                err = tempfile.TemporaryFile()
+                processes.append((subprocess.Popen(args, stdout=out, stderr=err, env=env, stdin=subprocess.DEVNULL), err))
+            while True:
+                codes = [process.poll() for process, _ in processes]
+                if all(code is not None for code in codes) or any(code not in (None, 0) for code in codes):
+                    break
+                time.sleep(0.2)
+        finally:
+            for process, _ in processes:
+                if process.poll() is None:
+                    process.kill()
+                process.wait()
+        results = []
+        for process, err in processes:
+            err.seek(0)
+            results.append((process.returncode, err.read().decode("utf-8", "replace")))
+            err.close()
+        return results
+
+    def _late_tables_to_split(self, tool, tables, dbname, dbuser, dbpass, dbhost):
+        """The late tables that can be dumped separately: the tool must support
+        --ignore-table-data and the tables must exist. Anything else is logged and
+        dumped as usual, in the main dump."""
+        if not supports_ignore_table_data(tool):
+            logging.warning(f"{tool} has no --ignore-table-data (MySQL's mysqldump): dump_late_tables is ignored "
+                            "and everything goes into one dump.")
+            return []
+        try:
+            found = existing_tables(tables, dbname, dbuser, dbpass, dbhost)
+        except RuntimeError as e:
+            logging.warning(f"Could not check the dump_late_tables: {e}. Everything goes into one dump.")
+            return []
+        missing = [table for table in tables if table not in found]
+        if missing:
+            logging.warning(f"dump_late_tables: {', '.join(missing)} not found in {dbname}; skipped.")
+        return found
 
     def _git_run(self, args, **kwargs):
         """Run git without ever prompting in non-interactive mode."""

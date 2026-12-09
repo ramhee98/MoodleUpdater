@@ -21,6 +21,9 @@ from modules.moodle_version import MoodleVersionChecker
 from modules.requirements import (branch_version, check_requirements, get_db_server_version, get_php_version,
                                   parse_environment)
 from modules.db_tuning import ImportTuning, parse_memory_mode
+from modules.late_tables import (
+    dump_late_tables, late_path, parse_late_tables, read_late_ids, validate_late_dump,
+)
 from modules.parallel_import import MAX_JOBS
 from modules.parallel_import import parse_jobs as parse_import_jobs
 from modules.rollback import (Rollback, code_root_of_backup, describe_record, eligible_records, select_record,
@@ -278,6 +281,24 @@ def verify_requirements(checker, local_release, remote_release, db=None):
     return not check_requirements(requirements, target, local_release, get_php_version(), db_version)
 
 
+def resolve_late_tables(config, configphppath):
+    """Full names of the dump_late_tables (with the table prefix from config.php, or
+    db_prefix in config.ini), [] if none, or None (logged) if the setting is invalid."""
+    setting = config.get('settings', 'dump_late_tables', fallback='').strip()
+    if not setting:
+        return []
+    if ConfigManager.get_bool(config, 'database', 'read_db_from_config', fallback=True):
+        prefix = ConfigManager.read_moodle_config(configphppath).get('prefix')
+        prefix = 'mdl_' if prefix is None else prefix
+    else:
+        prefix = config.get('database', 'db_prefix', fallback='mdl_').strip()
+    try:
+        return parse_late_tables(setting, prefix)
+    except ValueError as e:
+        logging.error(f"dump_late_tables: {e}. Nothing was changed.")
+        return None
+
+
 def read_db_settings(config, configphppath, non_interactive):
     """Return (dbname, dbuser, dbpass, dbhost) from config.php or config.ini,
     asking for the password when needed. Aborts if they are incomplete."""
@@ -380,6 +401,9 @@ def run_rollback(args, setup, pwd):
             logging.error(f"Refusing to restore the code: {problem}.")
             return 1
     db = None
+    configphp = None
+    # Tables the dump was made without (dump_late_tables) and where their rows are
+    late_tables_in_dump, late_file, late_ids, late_problem = [], None, {}, None
     if dump_file:
         configphp = os.path.join(full_path, 'config.php')
         if not os.path.isfile(configphp) and code_root:
@@ -393,10 +417,25 @@ def run_rollback(args, setup, pwd):
         if problem:
             logging.error(f"Refusing to restore the database: {problem}.")
             return 1
+        late_tables_in_dump = dump_late_tables(dump_file)
+        if late_tables_in_dump:
+            late_candidate = (record.get("late_dump_file") if record else None) or late_path(dump_file)
+            late_problem = validate_late_dump(late_candidate, late_tables_in_dump)
+            if late_problem is None and not args.rollback_skip_late:
+                late_file, late_ids = late_candidate, read_late_ids(late_candidate)
+            elif late_problem and not args.rollback_skip_late and non_interactive:
+                logging.error(f"Refusing to restore the database: {late_problem}, so "
+                              f"{', '.join(late_tables_in_dump)} would stay empty. Use --rollback-skip-late to "
+                              "restore without their rows.")
+                return 1
         if not dry_run:
             dbpass = ensure_db_connection(dbname, dbuser, dbpass, non_interactive, dbhost)
         db = (dbname, dbuser, dbpass, dbhost)
     safety_dump = bool(db) and not args.rollback_no_safety_dump
+    # The safety dump is split like an update's dump (dump_late_tables).
+    safety_late_tables = resolve_late_tables(config, configphp) if safety_dump else []
+    if safety_late_tables is None:
+        return 1
     import_jobs, defer_indexes = 1, False
     if db:
         defer_indexes = ConfigManager.get_bool(config, 'settings', 'rollback_defer_indexes', fallback=False)
@@ -470,6 +509,12 @@ def run_rollback(args, setup, pwd):
             logging.info(f"    loading it over up to {import_jobs} connections, one table each (rollback_import_jobs)")
         if defer_indexes:
             logging.info("    adding each table's secondary indexes after its data (rollback_defer_indexes)")
+        if late_file:
+            logging.info(f"  - then, with the site back up, load the rows of {', '.join(late_tables_in_dump)} from "
+                         f"{late_file} ({os.path.getsize(late_file) / 1024 ** 3:.1f} GB); the site is usable meanwhile")
+        elif late_tables_in_dump:
+            logging.warning(f"  - leave {', '.join(late_tables_in_dump)} EMPTY: "
+                            f"{late_problem or 'their rows are skipped (--rollback-skip-late)'}")
     if tuning:
         logging.info("  - temporarily tune the database server for the import (rollback_tune_db); this affects "
                      "the whole server, not only this database, and is put back afterwards")
@@ -495,7 +540,8 @@ def run_rollback(args, setup, pwd):
     start_time = time.time()
     rollback = Rollback(path, moodle, dry_run, db, import_jobs, defer_indexes)
     if safety_dump:
-        if not backup_manager.db_dump(*db[:3], False, db_dump_path, db[3], label="before_rollback"):
+        if not backup_manager.db_dump(*db[:3], False, db_dump_path, db[3], label="before_rollback",
+                                      late_tables=safety_late_tables):
             logging.error("The safety dump failed. Nothing was changed.")
             return 1
 
@@ -503,6 +549,9 @@ def run_rollback(args, setup, pwd):
     failed_steps = []
     webserver_stopped = False
     tuning_restored = True
+    db_restored = False
+    late_loaded_early = False
+    late_early_ok = True
     try:
         if service_manager.restart_webserver("stop"):
             webserver_stopped = True
@@ -516,6 +565,15 @@ def run_rollback(args, setup, pwd):
             try:
                 if not rollback.restore_database(dump_file):
                     failed_steps.append("Restoring the database")
+                else:
+                    db_restored = True
+                    # Before the site starts: new rows must get ids above the late rows still to come.
+                    if late_ids and not rollback.set_next_ids(late_ids):
+                        # Rows the site writes would take the late rows' ids: load them first instead.
+                        logging.warning("Loading the late tables before the site starts instead, so the site "
+                                        "stays down longer.")
+                        late_loaded_early = True
+                        late_early_ok = rollback.load_late(late_file, site_up=False)
             finally:
                 # Recorded after the restore steps: a restored database still gets its caches purged.
                 tuning_restored = not tuning or tuning.restore()
@@ -533,6 +591,15 @@ def run_rollback(args, setup, pwd):
             failed_steps.append("Starting the webserver")
         if not tuning_restored:
             failed_steps.append("Restoring the database server settings")
+    if not late_early_ok:
+        failed_steps.append("Loading the late tables")
+
+    if late_file and db_restored and not late_loaded_early:
+        logging.info(SEPARATOR)
+        if "Starting the webserver" not in failed_steps:
+            logging.info(f"The site is back up, {int(time.time() - start_time)} seconds after the rollback started.")
+        if not rollback.load_late(late_file):
+            failed_steps.append("Loading the late tables")
 
     logging.info(SEPARATOR)
     logging.info(f"Rollback finished in {int(time.time() - start_time)} seconds.")
@@ -540,8 +607,12 @@ def run_rollback(args, setup, pwd):
         logging.info(f"The replaced code is kept at {rollback.aside_path}. Undo with: "
                      f"mv '{full_path}' '{full_path}.broken' && mv '{rollback.aside_path}' '{full_path}'")
     if backup_manager.dump_file:
-        logging.info(f"The database before the rollback is saved in {backup_manager.dump_file}. Undo with: "
-                     f"mariadb -u {db[1]} -p {db[0]} < '{backup_manager.dump_file}'")
+        undo = f"mariadb -u {db[1]} -p {db[0]} < '{backup_manager.dump_file}'"
+        if backup_manager.late_dump_file:
+            undo += f" && mariadb -u {db[1]} -p {db[0]} < '{backup_manager.late_dump_file}'"
+        logging.info(f"The database before the rollback is saved in {backup_manager.dump_file}"
+                     + (f" and {backup_manager.late_dump_file}" if backup_manager.late_dump_file else "")
+                     + f". Undo with: {undo}")
     elif rollback.db_touched:
         logging.warning("No safety dump was made (--rollback-no-safety-dump).")
     if failed_steps:
@@ -659,8 +730,12 @@ def main():
         full_backup = resolve_option(args.full_backup, "Backup entire folder (containing moodle, moodledata, and data)?", "n", non_interactive)
 
     # Database dump process
+    late_tables = []
     if db_dump:
         dbname, dbuser, dbpass, dbhost = read_db_settings(config, configphppath, non_interactive)
+        late_tables = resolve_late_tables(config, configphppath)
+        if late_tables is None:
+            sys.exit(1)
 
         restart_database_flag = resolve_option(args.restart_database, "Restart database before dump?", "n", non_interactive)
 
@@ -854,7 +929,8 @@ def main():
                     backup_manager.prepare_clone, configphp, repo, branch, sync_submodules,
                     restore_submodules_from_backup, False, configphp_mode)))
             if db_dump:
-                lanes.append(("Database dump", partial(backup_manager.db_dump, dbname, dbuser, dbpass, verbose, db_dump_path, dbhost)))
+                lanes.append(("Database dump", partial(backup_manager.db_dump, dbname, dbuser, dbpass, verbose, db_dump_path,
+                                                       dbhost, late_tables=late_tables)))
 
             multithreading = len(lanes) > 1
             lanes_start = time.time()
@@ -914,6 +990,7 @@ def main():
             backup_folder=os.path.abspath(backup_manager.backup_folder) if backup_manager.backup_folder else None,
             backup_type=("full" if full_backup else "partial") if backup_manager.backup_folder else None,
             dump_file=os.path.abspath(backup_manager.dump_file) if backup_manager.dump_file else None,
+            late_dump_file=os.path.abspath(backup_manager.late_dump_file) if backup_manager.late_dump_file else None,
             dbname=dbname if db_dump else None,
             release_before=version_before[0], version_before=version_before[1],
             release_after=MoodleVersionChecker(full_path, None, None).get_local_version()[0],

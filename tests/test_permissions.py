@@ -13,11 +13,13 @@ def _mode(path):
 def test_dump_file_is_private(tmp_path, monkeypatch):
     old_umask = os.umask(0o022)
     try:
-        def fake_run(cmd, stdout=None, **kwargs):
-            stdout.write("-- dump\n")
-            return subprocess.CompletedProcess(cmd, 0, None, "")
+        def fake_dumps(commands, env):
+            for _, out in commands:
+                out.write("-- dump\n")
+                out.flush()
+            return [(0, "")] * len(commands)
 
-        monkeypatch.setattr(subprocess, "run", fake_run)
+        monkeypatch.setattr(MoodleBackupManager, "_run_dumps", staticmethod(fake_dumps))
         monkeypatch.setattr("modules.moodle_backup.SystemMonitor.start_monitoring", lambda *a: None)
         monkeypatch.setattr("modules.moodle_backup.SystemMonitor.stop_monitoring", lambda *a: None)
         manager = MoodleBackupManager(str(tmp_path), "moodle", str(tmp_path))

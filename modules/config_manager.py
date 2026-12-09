@@ -61,7 +61,7 @@ class ConfigManager:
     @staticmethod
     def read_moodle_config(config_path):
         """Reads the Moodle config.php file and extracts $CFG->dbhost, $CFG->dbname,
-        $CFG->dbuser and $CFG->dbpass.
+        $CFG->dbuser, $CFG->dbpass and $CFG->prefix.
 
         Only plain single- or double-quoted string literals are understood. Comments
         are ignored and, as in PHP, the last assignment wins. A setting that is
@@ -74,7 +74,7 @@ class ConfigManager:
             with open(config_path, 'r') as file:
                 content = ConfigManager._strip_php_comments(file.read())
 
-            for key in ('dbhost', 'dbname', 'dbuser', 'dbpass'):
+            for key in ('dbhost', 'dbname', 'dbuser', 'dbpass', 'prefix'):
                 cfg_values[key] = ConfigManager._last_literal_assignment(content, key)
 
         except FileNotFoundError:

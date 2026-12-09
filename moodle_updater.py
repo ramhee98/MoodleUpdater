@@ -26,8 +26,9 @@ from modules.late_tables import (
 )
 from modules.parallel_import import MAX_JOBS
 from modules.parallel_import import parse_jobs as parse_import_jobs
-from modules.rollback import (Rollback, code_root_of_backup, describe_record, eligible_records, select_record,
-                              validate_code_backup, validate_dump)
+from modules.rollback import (Rollback, code_root_of_backup, describe_record, dump_database_name,
+                              dump_prefix_problem, eligible_records, select_record, validate_code_backup,
+                              validate_dump)
 from modules.run_records import write_run_record
 from modules.service_manager import ServiceManager
 from modules.steps import run_step, run_steps_concurrently
@@ -281,19 +282,23 @@ def verify_requirements(checker, local_release, remote_release, db=None):
     return not check_requirements(requirements, target, local_release, get_php_version(), db_version)
 
 
+def read_table_prefix(config, configphppath):
+    """The table prefix: $CFG->prefix from config.php, or db_prefix in config.ini when
+    read_db_from_config is False. None if config.php does not set it as a plain string."""
+    if ConfigManager.get_bool(config, 'database', 'read_db_from_config', fallback=True):
+        return ConfigManager.read_moodle_config(configphppath).get('prefix')
+    return config.get('database', 'db_prefix', fallback='mdl_').strip()
+
+
 def resolve_late_tables(config, configphppath):
     """Full names of the dump_late_tables (with the table prefix from config.php, or
     db_prefix in config.ini), [] if none, or None (logged) if the setting is invalid."""
     setting = config.get('settings', 'dump_late_tables', fallback='').strip()
     if not setting:
         return []
-    if ConfigManager.get_bool(config, 'database', 'read_db_from_config', fallback=True):
-        prefix = ConfigManager.read_moodle_config(configphppath).get('prefix')
-        prefix = 'mdl_' if prefix is None else prefix
-    else:
-        prefix = config.get('database', 'db_prefix', fallback='mdl_').strip()
+    prefix = read_table_prefix(config, configphppath)
     try:
-        return parse_late_tables(setting, prefix)
+        return parse_late_tables(setting, 'mdl_' if prefix is None else prefix)
     except ValueError as e:
         logging.error(f"dump_late_tables: {e}. Nothing was changed.")
         return None
@@ -402,6 +407,7 @@ def run_rollback(args, setup, pwd):
             return 1
     db = None
     configphp = None
+    rename_from = None
     # Tables the dump was made without (dump_late_tables) and where their rows are
     late_tables_in_dump, late_file, late_ids, late_problem = [], None, {}, None
     if dump_file:
@@ -409,15 +415,21 @@ def run_rollback(args, setup, pwd):
         if not os.path.isfile(configphp) and code_root:
             configphp = os.path.join(code_root, 'config.php')
         dbname, dbuser, dbpass, dbhost = read_db_settings(config, configphp, non_interactive)
-        if record and record.get("dbname") and record["dbname"] != dbname:
+        if record and record.get("dbname") and record["dbname"] != dbname and not args.rollback_rename_db:
             logging.error(f"The run's dump is of database '{record['dbname']}', but the configured database is "
-                          f"'{dbname}'. Refusing to restore.")
+                          f"'{dbname}'. Refusing to restore (--rollback-rename-db loads it into '{dbname}').")
             return 1
-        problem = validate_dump(dump_file, dbname)
+        problem = validate_dump(dump_file, dbname, rename=args.rollback_rename_db)
         if problem:
             logging.error(f"Refusing to restore the database: {problem}.")
             return 1
+        dump_db = dump_database_name(dump_file)
+        rename_from = dump_db if dump_db != dbname else None
         late_tables_in_dump = dump_late_tables(dump_file)
+        problem = dump_prefix_problem(dump_file, read_table_prefix(config, configphp), late_tables_in_dump)
+        if problem:
+            logging.error(f"Refusing to restore the database: {problem}.")
+            return 1
         if late_tables_in_dump:
             late_candidate = (record.get("late_dump_file") if record else None) or late_path(dump_file)
             late_problem = validate_late_dump(late_candidate, late_tables_in_dump)
@@ -431,6 +443,21 @@ def run_rollback(args, setup, pwd):
         if not dry_run:
             dbpass = ensure_db_connection(dbname, dbuser, dbpass, non_interactive, dbhost)
         db = (dbname, dbuser, dbpass, dbhost)
+    # Which config.php the restored code gets, and whether the backup is of another site.
+    live_cfg, backup_cfg, config_differs = {}, {}, False
+    live_config_php = os.path.join(full_path, 'config.php')
+    if code_root and os.path.isfile(live_config_php) and os.path.isfile(os.path.join(code_root, 'config.php')):
+        backup_config_php = os.path.join(code_root, 'config.php')
+        live_cfg = ConfigManager.read_moodle_config(live_config_php)
+        backup_cfg = ConfigManager.read_moodle_config(backup_config_php)
+        with open(live_config_php, 'rb') as a, open(backup_config_php, 'rb') as b:
+            config_differs = a.read() != b.read()
+    other_wwwroot = backup_cfg.get('wwwroot') if (
+        live_cfg.get('wwwroot') and backup_cfg.get('wwwroot')
+        and live_cfg['wwwroot'].rstrip('/') != backup_cfg['wwwroot'].rstrip('/')) else None
+    chown = (config.get('settings', 'chown_user', fallback="www-data"),
+             config.get('settings', 'chown_group', fallback="www-data"))
+
     safety_dump = bool(db) and not args.rollback_no_safety_dump
     # The safety dump is split like an update's dump (dump_late_tables).
     safety_late_tables = resolve_late_tables(config, configphp) if safety_dump else []
@@ -502,9 +529,17 @@ def run_rollback(args, setup, pwd):
     logging.info("  - stop the webserver during the restore")
     if code_root:
         logging.info(f"  - replace the code in {full_path} with {code_root} (the current code is kept next to it)")
+        if config_differs:
+            logging.info("    the backup's config.php differs from the live one: " + (
+                "the backup's is restored (--rollback-backup-config)" if args.rollback_backup_config
+                else "the live one is kept"))
+        logging.info(f"    owned by {chown[0]}:{chown[1]} (chown_user, chown_group)")
     if db:
         logging.info(f"  - replace ALL data in database '{db[0]}' with {dump_file}")
         logging.info("    (everything written since that dump is lost: grades, submissions, logins)")
+        if rename_from:
+            logging.info(f"    the dump is of database '{rename_from}': it is loaded into '{db[0]}' "
+                         "(--rollback-rename-db)")
         if import_jobs > 1:
             logging.info(f"    loading it over up to {import_jobs} connections, one table each (rollback_import_jobs)")
         if defer_indexes:
@@ -515,6 +550,15 @@ def run_rollback(args, setup, pwd):
         elif late_tables_in_dump:
             logging.warning(f"  - leave {', '.join(late_tables_in_dump)} EMPTY: "
                             f"{late_problem or 'their rows are skipped (--rollback-skip-late)'}")
+    if other_wwwroot or rename_from:
+        source = f"another site ({other_wwwroot})" if other_wwwroot else f"database '{rename_from}'"
+        logging.warning(f"  - this backup looks like it comes from {source}. Not part of any backup:")
+        dataroot = live_cfg.get('dataroot') or (ConfigManager.read_moodle_config(live_config_php).get('dataroot')
+                                                if os.path.isfile(live_config_php) else None)
+        logging.warning(f"    moodledata: copy filedir from the other server to {dataroot or '<dataroot>'}/filedir, "
+                        "or uploaded files are missing")
+        logging.warning("    links in content still point to the other site: php admin/tool/replace/cli/replace.php "
+                        "--search=<old url> --replace=<new url>")
     if tuning:
         logging.info("  - temporarily tune the database server for the import (rollback_tune_db); this affects "
                      "the whole server, not only this database, and is put back afterwards")
@@ -538,7 +582,8 @@ def run_rollback(args, setup, pwd):
         _instance_lock = acquire_instance_lock(full_path)  # noqa: F841 (held until exit)
 
     start_time = time.time()
-    rollback = Rollback(path, moodle, dry_run, db, import_jobs, defer_indexes)
+    rollback = Rollback(path, moodle, dry_run, db, import_jobs, defer_indexes, rename_from=rename_from,
+                        chown=chown, keep_live_config=not args.rollback_backup_config)
     if safety_dump:
         if not backup_manager.db_dump(*db[:3], False, db_dump_path, db[3], label="before_rollback",
                                       late_tables=safety_late_tables):

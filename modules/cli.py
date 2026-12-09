@@ -74,6 +74,11 @@ def build_parser():
     rollback.add_argument("--rollback-skip-late", action="store_true",
                           help="Do not load the rows of the dump's late tables (dump_late_tables) after the site is "
                                "back up: they stay empty (default: False)")
+    rollback.add_argument("--rollback-rename-db", action="store_true",
+                          help="Load a dump of a database with another name (e.g. from another server) into the "
+                               "configured database (default: False)")
+    rollback.add_argument("--rollback-backup-config", action="store_true",
+                          help="Restore the backup's config.php instead of keeping the live one (default: False)")
     return parser
 
 
@@ -82,7 +87,8 @@ UPDATE_OPTIONS = ("directory_backup", "db_dump", "git_clone", "moodle_cli_upgrad
                   "force_continue", "restart_webserver", "restart_database", "full_backup", "sync_submodules_off",
                   "restore_submodules", "restore_plugins", "restore_plugins_manual", "skip_requirements_check")
 ROLLBACK_OPTIONS = ("rollback_run", "rollback_backup", "rollback_dump", "rollback_code_only", "rollback_db_only",
-                    "rollback_no_safety_dump", "rollback_skip_late")
+                    "rollback_no_safety_dump", "rollback_skip_late", "rollback_rename_db",
+                    "rollback_backup_config")
 
 
 def _flag(name):
@@ -103,6 +109,10 @@ def validate_args(args, parser):
         if manual and (args.rollback_code_only or args.rollback_db_only):
             parser.error("--rollback-backup / --rollback-dump already say what to restore; "
                          "drop --rollback-code-only / --rollback-db-only")
+        if args.rollback_backup_config and (args.rollback_db_only or (args.rollback_dump and not args.rollback_backup)):
+            parser.error("--rollback-backup-config needs a code restore")
+        if args.rollback_rename_db and (args.rollback_code_only or (args.rollback_backup and not args.rollback_dump)):
+            parser.error("--rollback-rename-db needs a database restore")
     else:
         used = [_flag(name) for name in ROLLBACK_OPTIONS if getattr(args, name)]
         if used:

@@ -205,6 +205,7 @@ if "-e" not in sys.argv:
         state("late_content", sql.splitlines()[0])
         sys.exit(0)
     log("mariadb-import", sys.argv[-1])
+    state("import_use", " ".join(l for l in sql.splitlines() if l.startswith(("USE ", "CREATE DATABASE "))))
     if rc("FAKE_IMPORT_RC"):
         print("ERROR 2006: MySQL server has gone away", file=sys.stderr)
         sys.exit(rc("FAKE_IMPORT_RC"))

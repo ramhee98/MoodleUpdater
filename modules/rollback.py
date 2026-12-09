@@ -24,6 +24,7 @@ from modules.run_records import load_run_records
 DUMP_COMPLETED_MARKER = "-- Dump completed"
 # With --databases the dump selects its database near the top.
 _USE_RE = re.compile(r"^USE `((?:[^`]|``)+)`;", re.MULTILINE)
+_TABLE_MARKER_RE = re.compile(r"^-- Table structure for table `((?:[^`]|``)+)`", re.MULTILINE)
 _HEAD_BYTES = 256 * 1024
 _TAIL_BYTES = 4096
 
@@ -48,8 +49,9 @@ def dump_is_complete(path):
     return DUMP_COMPLETED_MARKER in tail
 
 
-def validate_dump(path, dbname):
-    """None if path is a complete dump of dbname, else the reason it is refused."""
+def validate_dump(path, dbname, rename=False):
+    """None if path is a complete dump of dbname (with rename, of any database),
+    else the reason it is refused."""
     try:
         st = os.lstat(path)
     except OSError as e:
@@ -64,8 +66,30 @@ def validate_dump(path, dbname):
         return f"cannot read the dump {path}: {e}"
     if name is None:
         return f"{path} does not select a database (no USE statement); it was not made by MoodleUpdater"
-    if name != dbname:
-        return f"{path} is a dump of database '{name}', but the configured database is '{dbname}'"
+    if name != dbname and not rename:
+        return (f"{path} is a dump of database '{name}', but the configured database is '{dbname}' "
+                "(--rollback-rename-db loads it into the configured database)")
+    return None
+
+
+def dump_prefix_problem(path, prefix, late_tables=()):
+    """None if the dump's first table and its late tables start with the table
+    prefix, else the reason it is refused. Without a prefix there is nothing to check."""
+    if not prefix:
+        return None
+    try:
+        with open(path, "rb") as f:
+            head = f.read(_HEAD_BYTES).decode("utf-8", errors="replace")
+    except OSError as e:
+        return f"cannot read the dump {path}: {e}"
+    match = _TABLE_MARKER_RE.search(head)
+    names = ([match.group(1).replace("``", "`")] if match else []) + list(late_tables)
+    if not names:
+        logging.warning(f"No table found near the start of {path}: its table prefix is not checked.")
+    for name in names:
+        if not name.startswith(prefix):
+            return (f"{path} has the table `{name}`, which does not start with the table prefix "
+                    f"'{prefix}' of config.php")
     return None
 
 
@@ -155,7 +179,8 @@ class Rollback:
     """Restores code and/or database. Each step returns True on success and logs
     what it did; paths needed to undo the rollback end up in the attributes."""
 
-    def __init__(self, path, moodle, dry_run=False, db=None, import_jobs=1, defer_indexes=False):
+    def __init__(self, path, moodle, dry_run=False, db=None, import_jobs=1, defer_indexes=False,
+                 rename_from=None, chown=None, keep_live_config=True):
         self.path = path
         self.moodle = moodle
         self.dry_run = dry_run
@@ -165,6 +190,12 @@ class Rollback:
         self.import_jobs = import_jobs
         # Add secondary indexes after each table's data (rollback_defer_indexes)
         self.defer_indexes = defer_indexes
+        # Database name the dump was made of, if it differs (--rollback-rename-db)
+        self.rename_from = rename_from
+        # (user, group) the restored code is given, or None
+        self.chown = chown
+        # Put the live config.php into the restored code (unless --rollback-backup-config)
+        self.keep_live_config = keep_live_config
         self.timestamp = time.strftime('%Y-%m-%d-%H-%M-%S')
         # Where the replaced code was moved (None until restore_code() succeeds)
         self.aside_path = None
@@ -181,8 +212,14 @@ class Rollback:
         staging = os.path.join(self.path, f".{self.moodle}_rollback_{self.timestamp}")
         aside = os.path.join(self.path, f".{self.moodle}_rolledback_{self.timestamp}")
         live = self.live_path
+        live_config = os.path.join(live, "config.php")
+        keep_config = self.keep_live_config and os.path.isfile(live_config) and not os.path.islink(live_config)
         if self.dry_run:
             logging.info(f"[Dry Run] Would copy {source_root} to {staging}")
+            if keep_config:
+                logging.info(f"[Dry Run] Would put the live config.php into {staging}")
+            if self.chown:
+                logging.info(f"[Dry Run] Would set ownership of {staging} to {self.chown[0]}:{self.chown[1]}")
             logging.info(f"[Dry Run] Would move {live} aside to {aside} and put the copy in its place")
             self.aside_path = aside
             return True
@@ -195,10 +232,31 @@ class Rollback:
                            stdin=subprocess.DEVNULL)
             live_mode = stat.S_IMODE(os.stat(live).st_mode) if os.path.isdir(live) else 0o755
             os.chmod(staging, live_mode)
+            if keep_config:
+                # The backup's config.php may be another server's (wwwroot, dataroot, database login).
+                target = os.path.join(staging, "config.php")
+                if os.path.lexists(target):
+                    os.unlink(target)  # never write through a symlink from the backup
+                shutil.copy2(live_config, target)
+                logging.info("The live config.php is kept.")
+            elif self.keep_live_config:
+                logging.warning("There is no live config.php: the backup's config.php is used.")
+            else:
+                logging.info("The backup's config.php is used (--rollback-backup-config).")
         except (OSError, subprocess.CalledProcessError) as e:
             logging.error(f"Copying the code backup failed: {e}. The current code was left untouched.")
             shutil.rmtree(staging, ignore_errors=True)
             return False
+        if self.chown:
+            # Before the swap, as for an update: a failure leaves the current code live.
+            try:
+                subprocess.run(['chown', '-R', f'{self.chown[0]}:{self.chown[1]}', staging], check=True,
+                               stdin=subprocess.DEVNULL)
+            except (OSError, subprocess.CalledProcessError) as e:
+                logging.error(f"Setting the ownership of the restored code failed: {e}. The current code was "
+                              "left untouched.")
+                shutil.rmtree(staging, ignore_errors=True)
+                return False
 
         moved = False
         try:
@@ -299,6 +357,9 @@ class Rollback:
         over = f" over up to {self.import_jobs} connections" if self.import_jobs > 1 else ""
         if self.defer_indexes:
             over += ", adding secondary indexes after each table's data"
+        rename = (self.rename_from, dbname) if self.rename_from and self.rename_from != dbname else None
+        if rename:
+            over += f", rewriting its database name '{self.rename_from}' to '{dbname}'"
         if self.dry_run:
             logging.info(f"[Dry Run] Would drop all tables and views in database {dbname}")
             logging.info(f"[Dry Run] Would load {dump} into {dbname}{over}")
@@ -334,9 +395,10 @@ class Rollback:
         client = ('--max_allowed_packet=1G', dbname)
         try:
             if self.import_jobs > 1:
-                error = load_dump(dump, self._command(*client), self._env(), self.import_jobs, self.defer_indexes)
+                error = load_dump(dump, self._command(*client), self._env(), self.import_jobs, self.defer_indexes,
+                                  rename)
             else:
-                error = load_dump_single(dump, self._command(*client), self._env(), self.defer_indexes)
+                error = load_dump_single(dump, self._command(*client), self._env(), self.defer_indexes, rename)
         except OSError as e:
             logging.error(f"Could not read {dump}: {e}")
             return False

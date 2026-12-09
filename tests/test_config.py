@@ -40,12 +40,17 @@ def test_read_moodle_config_single_quotes(tmp_path):
     cfg = _read(tmp_path, "$CFG->dbhost = 'localhost';\n$CFG->dbname = 'moodle';\n"
                           "$CFG->dbuser = 'moodleuser';\n$CFG->dbpass = 'p@ss';\n")
     assert cfg == {"dbhost": "localhost", "dbname": "moodle", "dbuser": "moodleuser", "dbpass": "p@ss",
-                   "prefix": None}
+                   "prefix": None, "wwwroot": None, "dataroot": None}
 
 
 def test_read_moodle_config_prefix(tmp_path):
     assert _read(tmp_path, "$CFG->prefix    = 'mdl_';\n")["prefix"] == "mdl_"
     assert _read(tmp_path, "$CFG->prefix = '';\n")["prefix"] == ""
+
+
+def test_read_moodle_config_wwwroot_and_dataroot(tmp_path):
+    cfg = _read(tmp_path, "$CFG->wwwroot   = 'https://moodle.example.org';\n$CFG->dataroot  = '/var/moodledata';\n")
+    assert cfg["wwwroot"] == "https://moodle.example.org" and cfg["dataroot"] == "/var/moodledata"
 
 
 def test_read_moodle_config_double_quotes_empty_and_escapes(tmp_path):

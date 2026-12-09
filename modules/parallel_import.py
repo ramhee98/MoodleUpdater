@@ -20,6 +20,10 @@ KEY / UNIQUE KEY indexes are added by one ALTER TABLE after its data: InnoDB the
 builds each index once from sorted keys instead of inserting every row into it at
 a random place, which slows down a large table more the less of it fits in memory.
 Tables without a primary key, or with foreign keys, are loaded unchanged.
+
+With rename=(source, target), a dump of database source is loaded into target: its
+CREATE DATABASE and USE lines, which only appear in the header and the trailer, are
+rewritten on the way. Table blocks are sent unchanged.
 """
 import os
 import logging
@@ -57,6 +61,50 @@ def parse_jobs(value):
     if not value:
         return DEFAULT_JOBS
     return int(value) if value.isdigit() and 1 <= int(value) <= MAX_JOBS else None
+
+
+def _quoted(name):
+    return b"`" + name.encode("utf-8").replace(b"`", b"``") + b"`"
+
+
+def rename_line(line, rename):
+    """line with the database of rename=(source, target) replaced if it is a USE,
+    CREATE DATABASE or "-- Current Database:" line of source; any other line as is."""
+    if not rename:
+        return line
+    source, target = map(_quoted, rename)
+    for prefix in (b"USE ", b"-- Current Database: "):
+        if line.startswith(prefix + source):
+            return prefix + target + line[len(prefix) + len(source):]
+    if line.startswith(b"CREATE DATABASE ") and source in line:
+        return line.replace(source, target, 1)
+    return line
+
+
+class _Renamer:
+    """Rewrites the lines of the header and trailer for a rename and notes lines that
+    still name the source database (a view or routine with a qualified name)."""
+
+    def __init__(self, rename):
+        self.rename = rename
+        self.leftover = 0
+
+    def __call__(self, data):
+        if not self.rename:
+            return data
+        source = _quoted(self.rename[0])
+        out = []
+        for line in data.splitlines(keepends=True):
+            new = rename_line(line, self.rename)
+            if new is line and source + b"." in line:
+                self.leftover += 1
+            out.append(new)
+        return b"".join(out)
+
+    def warn(self):
+        if self.leftover:
+            logging.warning(f"{self.leftover} line(s) of views or routines still name the database "
+                            f"`{self.rename[0]}`: check them in {self.rename[1]} (Moodle itself creates none).")
 
 
 def _unit_name(line):
@@ -203,6 +251,24 @@ class _Connection:
             if counter:
                 counter(len(data))
 
+    def copy_renamed(self, f, start, end, renamer, stop=None, counter=None):
+        """Send bytes start..end of f, line by line through renamer."""
+        f.seek(start)
+        remaining, batch, size = end - start, [], 0
+        while remaining and not (stop and stop.is_set()):
+            line = f.readline(min(CHUNK, remaining))
+            if not line:
+                raise OSError("the dump ended early")
+            remaining -= len(line)
+            batch.append(line)
+            size += len(line)
+            if size >= CHUNK or not remaining:
+                data = renamer(b"".join(batch))
+                batch, size = [], 0
+                self.send(data)
+                if counter:
+                    counter(len(data))
+
     def close_input(self):
         try:
             self.process.stdin.close()
@@ -223,9 +289,10 @@ class _Connection:
         self.process.wait()
 
 
-def load_dump_single(path, command, env, defer=False):
+def load_dump_single(path, command, env, defer=False, rename=None):
     """Send the whole dump at path over one connection started as command (with defer,
-    each table's secondary indexes after its data), logging progress every
+    each table's secondary indexes after its data; with rename=(source, target), into
+    target), logging progress every
     PROGRESS_SECONDS. Returns None on success, else the client's error output (not
     sanitized). Raises OSError if the dump cannot be read or the client cannot be
     started."""
@@ -241,11 +308,14 @@ def load_dump_single(path, command, env, defer=False):
                     progress["last"] = time.monotonic()
                     _progress(progress["sent"], total, progress["started"])
 
+            renamer = _Renamer(rename)
             try:
-                if defer:
+                if defer or rename:
                     for kind, start, end, name in scan_dump(path):
                         if kind == "unit":
-                            _send_unit(connection, f, start, end, True, None, counter, name)
+                            _send_unit(connection, f, start, end, defer, None, counter, name)
+                        elif rename:
+                            connection.copy_renamed(f, start, end, renamer, None, counter)
                         else:
                             connection.copy(f, start, end, None, counter)
                 else:
@@ -253,22 +323,27 @@ def load_dump_single(path, command, env, defer=False):
             except BrokenPipeError:
                 pass  # it exited: error() says why
             connection.close_input()
-            return connection.error()
+            error = connection.error()
+            if error is None:
+                renamer.warn()
+            return error
         finally:
             connection.kill()  # only if still running, e.g. after Ctrl+C
 
 
-def load_dump(path, command, env, jobs, defer=False):
+def load_dump(path, command, env, jobs, defer=False, rename=None):
     """Load the dump at path with jobs connections, each started as command (the
     client with its login and database, reading SQL on stdin); with defer, each
-    table's secondary indexes after its data. Returns None on success, else the
+    table's secondary indexes after its data; with rename=(source, target), into
+    target. Returns None on success, else the
     client's error output (not sanitized: the caller knows the password). Raises
     OSError if the dump cannot be read."""
     jobs = max(1, int(jobs))
     ranges = scan_dump(path)
     _, _, header_end, _ = next(ranges)
+    renamer = _Renamer(rename)
     with open(path, "rb") as f:
-        header = f.read(header_end)
+        header = renamer(f.read(header_end))
         total = f.seek(0, 2)
 
     units = queue.Queue(maxsize=jobs * 2)
@@ -378,7 +453,10 @@ def load_dump(path, command, env, jobs, defer=False):
                     try:
                         if connect() is None:
                             return problems[0]
-                        connections[-1].copy(f, *trailer[0])
+                        if rename:
+                            connections[-1].copy_renamed(f, *trailer[0], renamer)
+                        else:
+                            connections[-1].copy(f, *trailer[0])
                     except BrokenPipeError:
                         pass  # it exited: error() says why
                 last = connections[-1]  # connect() adds it before sending the header
@@ -388,6 +466,7 @@ def load_dump(path, command, env, jobs, defer=False):
                     return error
             if counts["tables"]:
                 logging.info(f"Loaded {counts['tables']} table(s) over {used} connection(s).")
+            renamer.warn()
             return None
 
         # A failure: report the client that failed by itself, not the ones killed below.

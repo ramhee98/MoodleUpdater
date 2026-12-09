@@ -340,3 +340,63 @@ def test_deferred_single_connection_sends_everything_else_unchanged(dump, client
     command, out = client
     assert load_dump_single(dump, command(), dict(os.environ), defer=True) is None
     assert outputs(out) == [dump.read_text()]  # no secondary indexes in this dump: nothing changes
+
+
+# --- loading a dump of another database name (--rollback-rename-db) ----------------------
+
+from modules.parallel_import import rename_line  # noqa: E402
+
+
+@pytest.mark.parametrize("line, expected", [
+    (b"USE `moodle`;\n", b"USE `test`;\n"),
+    (b"CREATE DATABASE /*!32312 IF NOT EXISTS*/ `moodle` /*!40100 DEFAULT CHARACTER SET utf8mb4 */;\n",
+     b"CREATE DATABASE /*!32312 IF NOT EXISTS*/ `test` /*!40100 DEFAULT CHARACTER SET utf8mb4 */;\n"),
+    (b"-- Current Database: `moodle`\n", b"-- Current Database: `test`\n"),
+    (b"USE `moodle2`;\n", b"USE `moodle2`;\n"),
+    (b"INSERT INTO `t` VALUES ('USE `moodle`;');\n", b"INSERT INTO `t` VALUES ('USE `moodle`;');\n"),
+])
+def test_rename_line(line, expected):
+    assert rename_line(line, ("moodle", "test")) == expected
+    assert rename_line(line, None) is line
+
+
+def test_rename_line_quotes_backticks():
+    assert rename_line(b"USE `a``b`;\n", ("a`b", "c")) == b"USE `c`;\n"
+
+
+def _expected_renamed(dump):
+    return (dump.read_text().replace("USE `moodle`;", "USE `test`;")
+            .replace("-- Current Database: `moodle`", "-- Current Database: `test`"))
+
+
+def test_single_connection_renames_only_header_and_trailer(dump, client):
+    command, out = client
+    assert load_dump_single(dump, command(), dict(os.environ), rename=("moodle", "test")) is None
+    assert outputs(out) == [_expected_renamed(dump)]
+
+
+@pytest.mark.parametrize("jobs", [1, 3])
+def test_parallel_load_renames_the_header_of_every_connection(dump, client, jobs):
+    command, out = client
+    assert load_dump(dump, command(), dict(os.environ), jobs=jobs, rename=("moodle", "test")) is None
+    sent = outputs(out)
+    assert all("USE `test`;" in text and "`moodle`" not in text for text in sent)
+    assert sum(text.count("t2 row 2") for text in sent) == 1
+
+
+def test_rename_keeps_table_data_that_looks_like_use(tmp_path, client):
+    command, out = client
+    path = tmp_path / "tricky.sql"
+    path.write_text(HEADER + table("t1") + "INSERT INTO `t1` VALUES (9,'\\nUSE `moodle`;');\n" + TRAILER)
+    assert load_dump_single(path, command(), dict(os.environ), rename=("moodle", "test")) is None
+    (text,) = outputs(out)
+    assert "VALUES (9,'\\nUSE `moodle`;')" in text and "\nUSE `test`;\n" in text
+
+
+def test_rename_warns_about_qualified_names_left_in_views(tmp_path, client, caplog):
+    command, _ = client
+    path = tmp_path / "view.sql"
+    path.write_text(HEADER + table("t1") + TRAILER.replace("FROM t1", "FROM `moodle`.`t1`"))
+    with caplog.at_level("WARNING"):
+        assert load_dump_single(path, command(), dict(os.environ), rename=("moodle", "test")) is None
+    assert "1 line(s) of views or routines still name the database `moodle`" in caplog.text

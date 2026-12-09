@@ -560,3 +560,21 @@ def test_failed_parallel_import_keeps_webserver_stopped(updated_site):
 def test_dry_run_names_the_connections(updated_site):
     result = updated_site.run(*ROLLBACK, "--dry-run")
     assert "[Dry Run] Would load" in _out(result) and "over up to 4 connections" in _out(result)
+
+
+def test_deferred_indexes_are_opt_in_and_named(updated_site):
+    site = _dump_with_tables(updated_site)
+    site.write_config(allow_rollback="True", rollback_defer_indexes="True")
+    result = site.run(*ROLLBACK)
+    out = _out(result)
+    assert result.returncode == 0, out
+    assert site.live_version() == OLD_VERSION
+    assert "adding each table's secondary indexes after its data (rollback_defer_indexes)" in out
+    assert "over up to 4 connections, adding secondary indexes after each table's data" in out
+    assert site.calls("mariadb-tmpdir") == [["mariadb-tmpdir"]]
+
+
+def test_deferred_indexes_off_by_default(updated_site):
+    result = _dump_with_tables(updated_site).run(*ROLLBACK)
+    assert result.returncode == 0, _out(result)
+    assert "secondary indexes" not in _out(result)

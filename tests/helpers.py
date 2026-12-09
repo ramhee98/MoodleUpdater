@@ -113,6 +113,10 @@ if "SELECT VERSION();" in sys.argv:
     print(os.environ.get("FAKE_DB_VERSION", "10.11.6-MariaDB-0+deb12u1"))
     sys.exit(0)
 sql = sys.argv[sys.argv.index("-e") + 1] if "-e" in sys.argv else ""
+if sql.startswith("SELECT @@tmpdir"):
+    log("mariadb-tmpdir")
+    print(os.environ.get("FAKE_DB_TMPDIR", "/var/tmp\\t"))
+    sys.exit(0)
 if sql.startswith("SELECT @@version"):
     log("mariadb-memory")
     print(os.environ.get("FAKE_DB_MEMORY", "10.11.6-MariaDB-0+deb12u1\t134217728\t100663296\t/var/lib/mysql/"))

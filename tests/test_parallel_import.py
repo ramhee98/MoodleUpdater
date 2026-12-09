@@ -7,7 +7,9 @@ import threading
 import pytest
 
 from modules import parallel_import
-from modules.parallel_import import load_dump, load_dump_single, parse_jobs, scan_dump
+from modules.parallel_import import (
+    defer_indexes, index_sort_warning, load_dump, load_dump_single, parse_jobs, scan_dump,
+)
 from tools.benchmark_import import generate_dump
 
 HEADER = "/*!40101 SET NAMES utf8mb4 */;\n-- Current Database: `moodle`\nUSE `moodle`;\n"
@@ -236,3 +238,105 @@ def test_progress_is_logged(dump, client, monkeypatch, caplog, loader):
     assert lines and all("GB (" in line and "min so far" in line for line in lines)
     if loader == "single":
         assert lines[-1].startswith("  sent 0.0 of 0.0 GB (100%)")
+
+
+# --- deferred indexes (rollback_defer_indexes) ---------------------------------------
+
+CREATE = b"""CREATE TABLE `mdl_files` (
+  `id` bigint(10) NOT NULL AUTO_INCREMENT,
+  `contenthash` varchar(40) NOT NULL DEFAULT '',
+  `pathnamehash` varchar(40) NOT NULL DEFAULT '',
+  `filename` varchar(255) NOT NULL DEFAULT ',',
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `mdl_file_pat_uix` (`pathnamehash`),
+  KEY `mdl_file_con_ix` (`contenthash`) COMMENT 'by hash',
+  KEY `mdl_file_fil_ix` (`filename`(20))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci ROW_FORMAT=DYNAMIC COMMENT='files';
+"""
+
+
+def test_defer_indexes_keeps_the_primary_key_and_moves_the_others():
+    new, alter = defer_indexes(CREATE)
+    assert new == b"""CREATE TABLE `mdl_files` (
+  `id` bigint(10) NOT NULL AUTO_INCREMENT,
+  `contenthash` varchar(40) NOT NULL DEFAULT '',
+  `pathnamehash` varchar(40) NOT NULL DEFAULT '',
+  `filename` varchar(255) NOT NULL DEFAULT ',',
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci ROW_FORMAT=DYNAMIC COMMENT='files';
+"""
+    assert alter == (b"ALTER TABLE `mdl_files` ADD UNIQUE KEY `mdl_file_pat_uix` (`pathnamehash`), "
+                     b"ADD KEY `mdl_file_con_ix` (`contenthash`) COMMENT 'by hash', "
+                     b"ADD KEY `mdl_file_fil_ix` (`filename`(20));\n")
+
+
+@pytest.mark.parametrize("create", [
+    # no primary key: the first unique index would become the clustered index
+    b"CREATE TABLE `a` (\n  `x` int NOT NULL,\n  UNIQUE KEY `ux` (`x`)\n) ENGINE=InnoDB;\n",
+    # a foreign key needs its index from the start
+    b"CREATE TABLE `b` (\n  `id` int NOT NULL,\n  `p` int,\n  PRIMARY KEY (`id`),\n  KEY `p` (`p`),\n"
+    b"  CONSTRAINT `fk` FOREIGN KEY (`p`) REFERENCES `a` (`x`)\n) ENGINE=InnoDB;\n",
+    # nothing to defer
+    b"CREATE TABLE `c` (\n  `id` int NOT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB;\n",
+    # not in mariadb-dump's layout
+    b"CREATE TABLE `d` (id int);\n",
+])
+def test_defer_indexes_leaves_other_tables_alone(create):
+    assert defer_indexes(create) == (create, None)
+
+
+def test_defer_indexes_on_the_mock_tables(tmp_path):
+    path = tmp_path / "mock.sql"
+    generate_dump(path, 3 * 1024 * 1024)
+    text = path.read_bytes()
+    creates = [text[i:text.index(b";\n", i) + 2] for i in range(len(text)) if text.startswith(b"CREATE TABLE ", i)]
+    deferred = [defer_indexes(c) for c in creates]
+    assert [a.count(b" ADD ") for _, a in deferred] == [4, 4, 2]
+    for new, _ in deferred:
+        assert b"PRIMARY KEY (`id`)\n)" in new and b"  KEY " not in new and b"UNIQUE KEY" not in new
+
+
+def test_index_sort_warning(tmp_path):
+    mounts = tmp_path / "mounts"
+    mounts.write_text("/dev/sda1 / ext4 rw 0 0\ntmpfs /tmp tmpfs rw 0 0\n/dev/sdb1 /srv xfs rw 0 0\n")
+    assert "in memory (tmpfs)" in index_sort_warning("/tmp", "", mounts)
+    assert "in memory (tmpfs)" in index_sort_warning("/var/tmp", "/tmp/mysql", mounts)  # innodb_tmpdir first
+    assert index_sort_warning("/tmp", "/srv/mysql-sort", mounts) is None
+    assert index_sort_warning("/var/tmp:/tmp", "", mounts) is None  # the first of a list is used
+    assert index_sort_warning("/tmpfoo", "", mounts) is None  # a prefix is not a mount point
+    assert index_sort_warning("", "", mounts) is None
+    assert "in memory (tmpfs)" in index_sort_warning("/tmp", "NULL", mounts)  # unset, as the client prints it
+
+
+def keyed_table(name):
+    return (f"\n--\n-- Table structure for table `{name}`\n--\n\n"
+            f"CREATE TABLE `{name}` (\n  `id` int NOT NULL,\n  `u` int NOT NULL,\n  PRIMARY KEY (`id`),\n"
+            f"  KEY `{name}_u_ix` (`u`)\n) ENGINE=InnoDB;\n\nLOCK TABLES `{name}` WRITE;\n"
+            f"INSERT INTO `{name}` VALUES (1,2),(2,3);\nUNLOCK TABLES;\n")
+
+
+@pytest.mark.parametrize("jobs", [1, 3])
+def test_deferred_load_adds_the_indexes_after_the_data(tmp_path, client, jobs):
+    command, out = client
+    path = tmp_path / "dump.sql"
+    path.write_text(HEADER + keyed_table("k1") + table("plain") + keyed_table("k2") + TRAILER)
+    if jobs == 1:
+        assert load_dump_single(path, command(), dict(os.environ), defer=True) is None
+    else:
+        assert load_dump(path, command(), dict(os.environ), jobs, defer=True) is None
+    sent = "".join(outputs(out))
+    for name in ("k1", "k2"):
+        alter = f"ALTER TABLE `{name}` ADD KEY `{name}_u_ix` (`u`);\n"
+        assert sent.count(alter) == 1
+        assert f"  KEY `{name}_u_ix`" not in sent
+        # After the data and the UNLOCK TABLES of the same table.
+        data = sent.index(f"INSERT INTO `{name}`")
+        assert data < sent.index("UNLOCK TABLES;", data) < sent.index(alter)
+    assert "ALTER TABLE `plain`" not in sent and "CREATE TABLE `plain` (id int);" in sent
+    assert "Final view structure" in sent
+
+
+def test_deferred_single_connection_sends_everything_else_unchanged(dump, client):
+    command, out = client
+    assert load_dump_single(dump, command(), dict(os.environ), defer=True) is None
+    assert outputs(out) == [dump.read_text()]  # no secondary indexes in this dump: nothing changes

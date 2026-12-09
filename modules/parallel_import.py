@@ -14,7 +14,14 @@ in order. A dump without table markers is loaded over one connection as a whole.
 
 Nothing in the dump is parsed beyond those comment lines: a data line never starts
 with "-- ", since the dump escapes newlines inside values.
+
+With defer_indexes, each table's CREATE TABLE keeps only its primary key, and its
+KEY / UNIQUE KEY indexes are added by one ALTER TABLE after its data: InnoDB then
+builds each index once from sorted keys instead of inserting every row into it at
+a random place, which slows down a large table more the less of it fits in memory.
+Tables without a primary key, or with foreign keys, are loaded unchanged.
 """
+import os
 import logging
 import queue
 import subprocess
@@ -27,6 +34,11 @@ UNIT_MARKERS = (b"-- Table structure for table ", b"-- Temporary table structure
 TRAILER_MARKERS = (b"-- Final view structure for view ", b"-- Dumping routines", b"-- Dumping events",
                    b"-- Current Database: ")
 CHUNK = 1024 * 1024
+# A table's CREATE TABLE is looked for in this much of its block.
+HEAD_BYTES = 1024 * 1024
+# Tables at least this large get a log line when their indexes are added.
+LARGE_TABLE = 100 * 1024 * 1024
+MEMORY_FILESYSTEMS = ("tmpfs", "ramfs")
 DEFAULT_JOBS = 4
 MAX_JOBS = 32
 PROGRESS_SECONDS = 60
@@ -81,6 +93,86 @@ def scan_dump(path):
         yield ("trailer", offset, size, None)
 
 
+def defer_indexes(create):
+    """(CREATE TABLE without its secondary indexes, ALTER TABLE that adds them) for a
+    CREATE TABLE statement as mariadb-dump writes it (bytes, one definition per line),
+    or (create, None) to load the table unchanged."""
+    lines = create.split(b"\n")
+    first = lines[0].rstrip()
+    if not first.startswith(b"CREATE TABLE ") or not first.endswith(b"("):
+        return create, None
+    close = next((i for i, line in enumerate(lines) if line.startswith(b")")), None)
+    if close is None:
+        return create, None
+    body = lines[1:close]
+    stripped = [line.strip() for line in body]
+    # Without a primary key the first unique index becomes the clustered index, and a
+    # foreign key needs its index from the start: leave such tables as they are.
+    if not any(line.startswith(b"PRIMARY KEY") for line in stripped) or any(b"FOREIGN KEY" in line for line in body):
+        return create, None
+    kept, deferred = [], []
+    for line in body:
+        item = line[:-1] if line.endswith(b",") else line  # exactly the separator, not a quoted ','
+        if item.strip().startswith((b"KEY ", b"UNIQUE KEY ")):
+            deferred.append(item.strip())
+        else:
+            kept.append(item)
+    if not deferred:
+        return create, None
+    name = first[len(b"CREATE TABLE "):-1].rstrip()
+    new = b"\n".join([first, b",\n".join(kept), *lines[close:]])
+    alter = b"ALTER TABLE " + name + b" " + b", ".join(b"ADD " + d for d in deferred) + b";\n"
+    return new, alter
+
+
+def index_sort_warning(tmpdir, innodb_tmpdir, mounts_path="/proc/mounts"):
+    """A warning if the server sorts new indexes in memory-backed storage (tmpfs),
+    where the keys of a large table compete with the buffer pool for RAM, else None.
+    Only meaningful for a database server on this machine."""
+    innodb_tmpdir = (innodb_tmpdir or "").strip()
+    directory = (innodb_tmpdir if innodb_tmpdir != "NULL" else "") or (tmpdir or "").split(":")[0].strip()
+    if not directory:
+        return None
+    try:
+        with open(mounts_path) as f:
+            mounts = [line.split()[1:3] for line in f if len(line.split()) >= 3]
+    except OSError:
+        return None
+    path = os.path.realpath(directory)
+    best = max((m for m in mounts if path == m[0] or path.startswith(m[0].rstrip("/") + "/")),
+               key=lambda m: len(m[0]), default=None)
+    if best and best[1] in MEMORY_FILESYSTEMS:
+        return (f"the database server sorts the new indexes in {directory}, which is in memory ({best[1]}): "
+                "for a large table that takes RAM from the buffer pool or fills it up. Consider "
+                "innodb_tmpdir = <a directory on disk, owned by mysql> in the [mysqld] section of my.cnf.")
+    return None
+
+
+def _send_unit(connection, f, start, end, defer, stop=None, counter=None, name=None):
+    """Send one table block; with defer, without its secondary indexes, which an
+    ALTER TABLE at the end of the block adds."""
+    if defer:
+        f.seek(start)
+        head = f.read(min(HEAD_BYTES, end - start))
+        create = head.find(b"\nCREATE TABLE ")
+        data = head.find(b"\nINSERT ")
+        close = head.find(b"\n)", create) if create >= 0 else -1
+        done = head.find(b";\n", close) if close >= 0 else -1
+        if create >= 0 and done >= 0 and (data < 0 or done < data):
+            create, done = create + 1, done + 2
+            new, alter = defer_indexes(head[create:done])
+            if alter:
+                connection.send(head[:create] + new)
+                if counter:
+                    counter(done)
+                connection.copy(f, start + done, end, stop, counter)
+                if end - start >= LARGE_TABLE:
+                    logging.info(f"  adding the indexes of `{name}` after its data ({(end - start) / 2**30:.1f} GB)")
+                connection.send(alter)
+                return
+    connection.copy(f, start, end, stop, counter)
+
+
 class _Connection:
     """One client process fed through stdin; stderr goes to a file so a chatty
     client can never block on a full pipe."""
@@ -131,28 +223,33 @@ class _Connection:
         self.process.wait()
 
 
-def load_dump_single(path, command, env):
-    """Send the whole dump at path over one connection started as command, logging
-    progress every PROGRESS_SECONDS. Returns None on success, else the client's error
-    output (not sanitized). Raises OSError if the dump cannot be read or the client
-    cannot be started."""
+def load_dump_single(path, command, env, defer=False):
+    """Send the whole dump at path over one connection started as command (with defer,
+    each table's secondary indexes after its data), logging progress every
+    PROGRESS_SECONDS. Returns None on success, else the client's error output (not
+    sanitized). Raises OSError if the dump cannot be read or the client cannot be
+    started."""
     with open(path, "rb") as f:
         total = f.seek(0, 2)
-        f.seek(0)
         connection = _Connection(command, env)
         try:
-            sent, started = 0, time.monotonic()
-            last = started
+            progress = {"sent": 0, "started": time.monotonic(), "last": time.monotonic()}
+
+            def counter(size):
+                progress["sent"] += size
+                if time.monotonic() - progress["last"] >= PROGRESS_SECONDS:
+                    progress["last"] = time.monotonic()
+                    _progress(progress["sent"], total, progress["started"])
+
             try:
-                while True:
-                    data = f.read(CHUNK)
-                    if not data:
-                        break
-                    connection.send(data)
-                    sent += len(data)
-                    if time.monotonic() - last >= PROGRESS_SECONDS:
-                        last = time.monotonic()
-                        _progress(sent, total, started)
+                if defer:
+                    for kind, start, end, name in scan_dump(path):
+                        if kind == "unit":
+                            _send_unit(connection, f, start, end, True, None, counter, name)
+                        else:
+                            connection.copy(f, start, end, None, counter)
+                else:
+                    connection.copy(f, 0, total, None, counter)
             except BrokenPipeError:
                 pass  # it exited: error() says why
             connection.close_input()
@@ -161,11 +258,12 @@ def load_dump_single(path, command, env):
             connection.kill()  # only if still running, e.g. after Ctrl+C
 
 
-def load_dump(path, command, env, jobs):
+def load_dump(path, command, env, jobs, defer=False):
     """Load the dump at path with jobs connections, each started as command (the
-    client with its login and database, reading SQL on stdin). Returns None on
-    success, else the client's error output (not sanitized: the caller knows the
-    password). Raises OSError if the dump cannot be read."""
+    client with its login and database, reading SQL on stdin); with defer, each
+    table's secondary indexes after its data. Returns None on success, else the
+    client's error output (not sanitized: the caller knows the password). Raises
+    OSError if the dump cannot be read."""
     jobs = max(1, int(jobs))
     ranges = scan_dump(path)
     _, _, header_end, _ = next(ranges)
@@ -239,8 +337,8 @@ def load_dump(path, command, env, jobs):
                         connection = connect()
                         if connection is None:
                             return
-                    start, end, _ = item
-                    connection.copy(f, start, end, stop, sent)
+                    start, end, name = item
+                    _send_unit(connection, f, start, end, defer, stop, sent, name)
         except BrokenPipeError:
             stop.set()
         except OSError as e:

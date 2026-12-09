@@ -92,11 +92,11 @@ class FakeServer:
     def size(self, dbname):
         return 3 * MIB
 
-    def load(self, dbname, dump, jobs=1):
-        self.calls.append(("load", jobs))
+    def load(self, dbname, dump, jobs=1, defer=False):
+        self.calls.append(("load", jobs, defer))
         if self.fail_tuned and FakeTuning.applied:
             raise RuntimeError("loading the dump failed: boom")
-        return 10.0 if not FakeTuning.applied else 5.0 if jobs == 1 else 2.5
+        return 10.0 if not FakeTuning.applied else 5.0 if jobs == 1 else 2.0 if defer else 2.5
 
 
 class FakeTuning:
@@ -226,7 +226,7 @@ def test_parallel_variant_is_tuned_and_uses_the_jobs(fakes):
     monkeypatch.setattr(bench, "Server", lambda dbhost, user: server)
     results, _ = bench.run_benchmark(args, dump)
     assert results == {"tuned": [5.0], "parallel": [2.5]}
-    assert [c for c in server.calls if c[0] == "load"] == [("load", 1), ("load", 4)]
+    assert [c for c in server.calls if c[0] == "load"] == [("load", 1, False), ("load", 4, False)]
     assert len(FakeTuning.instances) == 2 and all(t.restored for t in FakeTuning.instances)
 
 
@@ -252,3 +252,20 @@ def test_parse_variants_rejects(text):
 def test_parallel_needs_two_jobs():
     with pytest.raises(SystemExit):
         bench.main(["--generate-only", "--variants", "parallel", "--jobs", "1"])
+
+
+def test_deferred_variant_is_tuned_parallel_and_deferred(fakes):
+    args, dump, monkeypatch = fakes
+    args.variants, args.runs = ("parallel", "deferred"), 1
+    server = FakeServer()
+    monkeypatch.setattr(bench, "Server", lambda dbhost, user: server)
+    results, _ = bench.run_benchmark(args, dump)
+    assert results == {"parallel": [2.5], "deferred": [2.0]}
+    assert [c for c in server.calls if c[0] == "load"] == [("load", 4, False), ("load", 4, True)]
+    assert all(t.restored for t in FakeTuning.instances)
+
+
+def test_deferred_variant_accepts_one_job():
+    assert bench.parse_variants("deferred") == ("deferred",)
+    with pytest.raises(SystemExit):
+        bench.main(["--generate-only", "--variants", "deferred", "--jobs", "0"])

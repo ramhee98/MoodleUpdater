@@ -15,7 +15,8 @@ import time
 
 from modules.db_tools import db_host_args, resolve_db_tool, sanitize_db_output
 from modules.moodle_version import MoodleVersionChecker
-from modules.parallel_import import load_dump, load_dump_single
+from modules.db_tuning import LOCAL_HOSTS
+from modules.parallel_import import index_sort_warning, load_dump, load_dump_single
 from modules.run_records import load_run_records
 
 # Written by mysqldump/mariadb-dump as the last line of a complete dump.
@@ -153,7 +154,7 @@ class Rollback:
     """Restores code and/or database. Each step returns True on success and logs
     what it did; paths needed to undo the rollback end up in the attributes."""
 
-    def __init__(self, path, moodle, dry_run=False, db=None, import_jobs=1):
+    def __init__(self, path, moodle, dry_run=False, db=None, import_jobs=1, defer_indexes=False):
         self.path = path
         self.moodle = moodle
         self.dry_run = dry_run
@@ -161,6 +162,8 @@ class Rollback:
         self.db = db
         # Connections that load the dump, one table each (rollback_import_jobs)
         self.import_jobs = import_jobs
+        # Add secondary indexes after each table's data (rollback_defer_indexes)
+        self.defer_indexes = defer_indexes
         self.timestamp = time.strftime('%Y-%m-%d-%H-%M-%S')
         # Where the replaced code was moved (None until restore_code() succeeds)
         self.aside_path = None
@@ -251,6 +254,8 @@ class Rollback:
         the dump."""
         dbname, _, dbpass, _ = self.db
         over = f" over up to {self.import_jobs} connections" if self.import_jobs > 1 else ""
+        if self.defer_indexes:
+            over += ", adding secondary indexes after each table's data"
         if self.dry_run:
             logging.info(f"[Dry Run] Would drop all tables and views in database {dbname}")
             logging.info(f"[Dry Run] Would load {dump} into {dbname}{over}")
@@ -273,15 +278,22 @@ class Rollback:
             logging.error(f"Dropping the tables failed: {sanitize_db_output(result.stderr, dbpass)}")
             return False
 
+        if self.defer_indexes and (self.db[3] or "").strip().lower() in LOCAL_HOSTS:
+            result = self._mysql('-N', '-B', '-e', "SELECT @@tmpdir, @@innodb_tmpdir;", stdin=subprocess.DEVNULL)
+            if result.returncode == 0:
+                tmpdir, _, innodb_tmpdir = result.stdout.strip("\n").partition("\t")
+                warning = index_sort_warning(tmpdir, innodb_tmpdir)
+                if warning:
+                    logging.warning(f"rollback_defer_indexes: {warning}")
         logging.info(f"Loading {dump} into {dbname}{over} (this can take a while)...")
         start = time.time()
         # The client buffer only grows as needed; the server's own limit still applies.
         client = ('--max_allowed_packet=1G', dbname)
         try:
             if self.import_jobs > 1:
-                error = load_dump(dump, self._command(*client), self._env(), self.import_jobs)
+                error = load_dump(dump, self._command(*client), self._env(), self.import_jobs, self.defer_indexes)
             else:
-                error = load_dump_single(dump, self._command(*client), self._env())
+                error = load_dump_single(dump, self._command(*client), self._env(), self.defer_indexes)
         except OSError as e:
             logging.error(f"Could not read {dump}: {e}")
             return False

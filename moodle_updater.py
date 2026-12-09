@@ -397,8 +397,9 @@ def run_rollback(args, setup, pwd):
             dbpass = ensure_db_connection(dbname, dbuser, dbpass, non_interactive, dbhost)
         db = (dbname, dbuser, dbpass, dbhost)
     safety_dump = bool(db) and not args.rollback_no_safety_dump
-    import_jobs = 1
+    import_jobs, defer_indexes = 1, False
     if db:
+        defer_indexes = ConfigManager.get_bool(config, 'settings', 'rollback_defer_indexes', fallback=False)
         import_jobs = parse_import_jobs(config.get('settings', 'rollback_import_jobs', fallback=''))
         if import_jobs is None:
             logging.error(f"rollback_import_jobs must be a whole number from 1 to {MAX_JOBS}. Nothing was changed.")
@@ -467,6 +468,8 @@ def run_rollback(args, setup, pwd):
         logging.info("    (everything written since that dump is lost: grades, submissions, logins)")
         if import_jobs > 1:
             logging.info(f"    loading it over up to {import_jobs} connections, one table each (rollback_import_jobs)")
+        if defer_indexes:
+            logging.info("    adding each table's secondary indexes after its data (rollback_defer_indexes)")
     if tuning:
         logging.info("  - temporarily tune the database server for the import (rollback_tune_db); this affects "
                      "the whole server, not only this database, and is put back afterwards")
@@ -490,7 +493,7 @@ def run_rollback(args, setup, pwd):
         _instance_lock = acquire_instance_lock(full_path)  # noqa: F841 (held until exit)
 
     start_time = time.time()
-    rollback = Rollback(path, moodle, dry_run, db, import_jobs)
+    rollback = Rollback(path, moodle, dry_run, db, import_jobs, defer_indexes)
     if safety_dump:
         if not backup_manager.db_dump(*db[:3], False, db_dump_path, db[3], label="before_rollback"):
             logging.error("The safety dump failed. Nothing was changed.")

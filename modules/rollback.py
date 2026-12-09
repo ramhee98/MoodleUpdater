@@ -27,6 +27,8 @@ _USE_RE = re.compile(r"^USE `((?:[^`]|``)+)`;", re.MULTILINE)
 _TABLE_MARKER_RE = re.compile(r"^-- Table structure for table `((?:[^`]|``)+)`", re.MULTILINE)
 _HEAD_BYTES = 256 * 1024
 _TAIL_BYTES = 4096
+# Run record kind of what a rollback replaced (update records have no kind).
+BEFORE_ROLLBACK = "before_rollback"
 
 
 # --- what to restore -----------------------------------------------------------------
@@ -156,16 +158,36 @@ def describe_record(record, now=None):
     if record.get("dump_file"):
         contents.append("dump")
     versions = f"{record.get('release_before') or '?'} -> {record.get('release_after') or '?'}"
-    status = "" if record.get("succeeded") else "  [update failed]"
+    if is_before_rollback(record):
+        target = record.get("rolled_back_to")
+        try:
+            target = datetime.datetime.strptime(target, "%Y-%m-%d-%H-%M-%S").strftime("%Y-%m-%d %H:%M")
+        except (TypeError, ValueError):
+            target = target or "files given by hand"
+        status = f"  [before rollback to {target}" + ("" if record.get("succeeded") else ", rollback failed") + "]"
+    else:
+        status = "" if record.get("succeeded") else "  [update failed]"
     return f"{when}  {versions}  {' + '.join(contents)}  ({_age(record['timestamp'], now)}){status}"
 
 
+def is_before_rollback(record):
+    """True for the record of what a rollback replaced (not of an update)."""
+    return record.get("kind") == BEFORE_ROLLBACK
+
+
+def default_choice(records):
+    """Index of the newest update run in records (newest first), else 0."""
+    return next((i for i, r in enumerate(records) if not is_before_rollback(r)), 0)
+
+
 def select_record(records, run):
-    """The record named by --rollback-run (a timestamp or 'latest'), or None."""
+    """The record named by --rollback-run (a timestamp or 'latest'), or None.
+    'latest' is the newest update run: retrying a rollback must never undo the
+    previous one. A record of what a rollback replaced is chosen by its timestamp."""
     if not records:
         return None
     if run == "latest":
-        return records[0]
+        return next((r for r in records if not is_before_rollback(r)), None)
     return next((r for r in records if r["timestamp"] == run), None)
 
 

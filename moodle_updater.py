@@ -26,9 +26,9 @@ from modules.late_tables import (
 )
 from modules.parallel_import import MAX_JOBS
 from modules.parallel_import import parse_jobs as parse_import_jobs
-from modules.rollback import (Rollback, code_root_of_backup, describe_record, dump_database_name,
-                              dump_prefix_problem, eligible_records, select_record, validate_code_backup,
-                              validate_dump)
+from modules.rollback import (BEFORE_ROLLBACK, Rollback, code_root_of_backup, default_choice, describe_record,
+                              dump_database_name, dump_prefix_problem, eligible_records, select_record,
+                              validate_code_backup, validate_dump)
 from modules.run_records import write_run_record
 from modules.service_manager import ServiceManager
 from modules.steps import run_step, run_steps_concurrently
@@ -354,8 +354,9 @@ def choose_rollback_record(records, args, non_interactive):
     print("Available runs to roll back to:")
     for number, record in enumerate(records, 1):
         print(f"  {number}) {describe_record(record)}")
+    default = str(default_choice(records) + 1)
     try:
-        answer = input("Choose a run [1]: ").strip() or "1"
+        answer = input(f"Choose a run [{default}]: ").strip() or default
     except EOFError:
         answer = ""
     if not answer.isdigit() or not 1 <= int(answer) <= len(records):
@@ -374,6 +375,7 @@ def run_rollback(args, setup, pwd):
     non_interactive, dry_run = args.non_interactive, setup.dry_run
     moodle, path, full_path = setup.moodle, setup.path, setup.full_path
     folder_backup_path, db_dump_path = resolve_output_paths(config, pwd)
+    keep_backups = read_keep_backups(config)
     logging.info(SEPARATOR)
     logging.info("ROLLBACK")
 
@@ -526,6 +528,7 @@ def run_rollback(args, setup, pwd):
         logging.info(f"  - restore the run {describe_record(record)}")
     if safety_dump:
         logging.info(f"  - first save a safety dump of database '{db[0]}' in {db_dump_path}")
+        logging.info("    (the site is still up while it runs: changes made meanwhile are not in it)")
     logging.info("  - stop the webserver during the restore")
     if code_root:
         logging.info(f"  - replace the code in {full_path} with {code_root} (the current code is kept next to it)")
@@ -582,6 +585,7 @@ def run_rollback(args, setup, pwd):
         _instance_lock = acquire_instance_lock(full_path)  # noqa: F841 (held until exit)
 
     start_time = time.time()
+    version_before = MoodleVersionChecker(full_path, None, None).get_local_version()
     rollback = Rollback(path, moodle, dry_run, db, import_jobs, defer_indexes, rename_from=rename_from,
                         chown=chown, keep_live_config=not args.rollback_backup_config)
     if safety_dump:
@@ -648,6 +652,24 @@ def run_rollback(args, setup, pwd):
 
     logging.info(SEPARATOR)
     logging.info(f"Rollback finished in {int(time.time() - start_time)} seconds.")
+    # What the rollback replaced, as a run of its own: listed by --rollback, restorable by its timestamp.
+    record_path = None
+    if not dry_run and (rollback.aside_path or backup_manager.dump_file):
+        record_path = write_run_record(
+            folder_backup_path, moodle, rollback.timestamp, kind=BEFORE_ROLLBACK,
+            moodle_path=os.path.realpath(full_path),
+            backup_folder=rollback.aside_path, backup_type="partial" if rollback.aside_path else None,
+            dump_file=os.path.abspath(backup_manager.dump_file) if backup_manager.dump_file else None,
+            late_dump_file=os.path.abspath(backup_manager.late_dump_file) if backup_manager.late_dump_file else None,
+            dbname=db[0] if backup_manager.dump_file else None,
+            release_before=version_before[0], version_before=version_before[1],
+            release_after=MoodleVersionChecker(full_path, None, None).get_local_version()[0],
+            rolled_back_to=record["timestamp"] if record else None,
+            succeeded=not failed_steps,
+        )
+    if record_path:
+        logging.info("Undo this rollback with: sudo python3 moodle_updater.py --rollback "
+                     f"--rollback-run {rollback.timestamp}")
     if rollback.aside_path:
         logging.info(f"The replaced code is kept at {rollback.aside_path}. Undo with: "
                      f"mv '{full_path}' '{full_path}.broken' && mv '{rollback.aside_path}' '{full_path}'")
@@ -660,6 +682,14 @@ def run_rollback(args, setup, pwd):
                      + f". Undo with: {undo}")
     elif rollback.db_touched:
         logging.warning("No safety dump was made (--rollback-no-safety-dump).")
+    if keep_backups and (rollback.aside_path or backup_manager.dump_file):
+        if failed_steps:
+            logging.info("Not removing old rollback backups because the rollback had errors.")
+        else:
+            logging.info(f"Keeping the newest {keep_backups} replaced code folder(s) and safety dump(s) of "
+                         "rollbacks, removing older ones.")
+            backup_manager.prune_rollback_backups(keep_backups, rollback.aside_path,
+                                                  db[0] if backup_manager.dump_file else None)
     if failed_steps:
         logging.error(f"FAILED STEPS: {', '.join(failed_steps)}")
     if dry_run:

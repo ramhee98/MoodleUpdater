@@ -245,6 +245,26 @@ class MoodleBackupManager:
             removed += self._prune_orphan_records(removed)
         return removed
 
+    def prune_rollback_backups(self, keep, aside_path=None, dbname=None):
+        """Delete all but the newest `keep` of what rollbacks left behind: replaced
+        code moved aside (.<moodle>_rolledback_<timestamp> in path) and safety dumps
+        (<db>_<timestamp>_before_rollback.sql with their .late.sql), each counted on
+        its own. As for updates, only kinds this rollback produced are pruned, so the
+        newest copy kept is always its own. Returns the removed paths."""
+        removed = []
+        if keep < 1:
+            return removed
+        if aside_path:
+            pattern = re.compile(rf"^\.{re.escape(self.moodle)}_rolledback_({_TIMESTAMP_RE})$")
+            removed += self._prune(self.path, pattern, keep, os.path.isdir, aside_path)
+        if self.dump_file and dbname:
+            pattern = re.compile(rf"^{re.escape(dbname)}_({_TIMESTAMP_RE})_before_rollback(?:-(\d+))?\.sql$")
+            dumps = self._prune(os.path.dirname(self.dump_file), pattern, keep, os.path.isfile, self.dump_file)
+            removed += dumps + self._remove_late_companions(dumps)
+        if removed:
+            removed += self._prune_orphan_records(removed)
+        return removed
+
     def _remove_late_companions(self, dumps):
         """Remove the .late.sql files of removed dumps (dump_late_tables)."""
         removed = []
@@ -341,7 +361,8 @@ class MoodleBackupManager:
 
     def db_dump(self, dbname, dbuser, dbpass, verbose, db_dump_path, dbhost=None, label=None, late_tables=()):
         """Perform database dump using mysqldump with progress monitoring. Returns True on success.
-        label is appended to the file name (keep_backups never prunes labelled dumps).
+        label is appended to the file name (an update's keep_backups never prunes
+        labelled dumps; a rollback's prunes its before_rollback ones).
         late_tables (full names, dump_late_tables) are dumped at the same time to a
         separate <dump>.late.sql that --rollback loads after the site is back up; the
         main dump keeps only their structure (see modules/late_tables.py)."""

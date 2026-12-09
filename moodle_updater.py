@@ -12,7 +12,7 @@ from functools import partial
 
 # Modules
 from modules.application_setup import ApplicationSetup
-from modules.cli import parse_args, resolve_option
+from modules.cli import parse_args, resolve_option, run_command
 from modules.db_tools import check_db_connection
 from modules.disk_space import check_disk_space
 from modules.moodle_backup import DEFAULT_CONFIG_PHP_MODE, MoodleBackupManager, is_within, tree_size
@@ -29,7 +29,7 @@ from modules.parallel_import import parse_jobs as parse_import_jobs
 from modules.rollback import (BEFORE_ROLLBACK, Rollback, code_root_of_backup, default_choice, describe_record,
                               dump_database_name, dump_prefix_problem, eligible_records, select_record,
                               validate_code_backup, validate_dump)
-from modules.run_records import write_run_record
+from modules.run_records import clean_note, load_run_records, update_run_record, write_run_record
 from modules.service_manager import ServiceManager
 from modules.steps import run_step, run_steps_concurrently
 from modules.system_monitor import SystemMonitor
@@ -365,6 +365,76 @@ def choose_rollback_record(records, args, non_interactive):
     return records[int(answer) - 1]
 
 
+def ask_note(args, non_interactive, question):
+    """The note for this run: --note, else asked (interactive only), cleaned. None if empty."""
+    if args.note is not None:
+        return clean_note(args.note)
+    if non_interactive:
+        return None
+    try:
+        answer = input(f"{question} (optional, Enter to skip): ")
+    except EOFError:
+        answer = ""
+    return clean_note(answer)
+
+
+def _instance_records(folder_backup_path, moodle, full_path):
+    """Run records of this Moodle instance, newest first (whether or not their files still exist)."""
+    wanted = os.path.realpath(full_path)
+    return [r for r in load_run_records(folder_backup_path, moodle)
+            if not r.get("moodle_path") or os.path.realpath(r["moodle_path"]) == wanted]
+
+
+def _sizes(record):
+    """'1.2 GB backup + 13.3 GB dump' for the files of a record that still exist."""
+    parts = []
+    for key, label in (("backup_folder", "backup"), ("dump_file", "dump"), ("late_dump_file", "late dump")):
+        path = record.get(key)
+        if not path:
+            continue
+        if os.path.isdir(path) and not os.path.islink(path):
+            parts.append(f"{tree_size(path) / 1024 ** 3:.1f} GB {label}")
+        elif os.path.isfile(path) and not os.path.islink(path):
+            parts.append(f"{os.path.getsize(path) / 1024 ** 3:.1f} GB {label}")
+        else:
+            parts.append(f"{label} removed")
+    return " + ".join(parts) or "no files"
+
+
+def run_runs_command(args, setup, pwd):
+    """--list-runs, --pin-run, --unpin-run, --note-run. Returns the exit code."""
+    folder_backup_path, _ = resolve_output_paths(setup.config, pwd)
+    records = _instance_records(folder_backup_path, setup.moodle, setup.full_path)
+    if args.list_runs:
+        if not records:
+            print(f"No runs of {setup.full_path} recorded in {folder_backup_path}.")
+            return 0
+        print(f"Runs of {setup.full_path} (newest first):")
+        for number, record in enumerate(records, 1):
+            print(f"  {number}) {describe_record(record)}")
+            print(f"     {record['timestamp']}: {_sizes(record)}")
+        return 0
+
+    timestamp = args.pin_run or args.unpin_run or args.note_run
+    record = next((r for r in records if r["timestamp"] == timestamp), None)
+    if record is None:
+        logging.error(f"No run {timestamp!r} found. Available: {', '.join(r['timestamp'] for r in records) or 'none'}")
+        return 1
+    fields = {}
+    if args.pin_run:
+        fields["pinned"] = True
+    elif args.unpin_run:
+        fields["pinned"] = None
+    if args.note is not None:
+        fields["note"] = clean_note(args.note)
+    if not update_run_record(record["record_path"], **fields):
+        return 1
+    (changed,) = [r for r in load_run_records(folder_backup_path, setup.moodle)
+                  if r["record_path"] == record["record_path"]]
+    logging.info(f"Updated run {timestamp}: {describe_record(changed)}")
+    return 0
+
+
 def run_rollback(args, setup, pwd):
     """Restore an earlier run's code and/or database. Returns the exit code."""
     config = setup.config
@@ -521,6 +591,13 @@ def run_rollback(args, setup, pwd):
             tuning.include_memory()
             memory_change = suggested
 
+    note = None
+    if safety_dump or code_root:
+        note = ask_note(args, non_interactive, "Note for what this rollback replaces")
+    elif args.note is not None or args.pin:
+        logging.warning("--note and --pin are kept with what a rollback replaces; this rollback saves nothing "
+                        "(--rollback-no-safety-dump, database only), so they are ignored.")
+
     # Say exactly what will happen and get an explicit confirmation.
     logging.info(SEPARATOR)
     logging.info("The rollback will:")
@@ -529,6 +606,9 @@ def run_rollback(args, setup, pwd):
     if safety_dump:
         logging.info(f"  - first save a safety dump of database '{db[0]}' in {db_dump_path}")
         logging.info("    (the site is still up while it runs: changes made meanwhile are not in it)")
+    if note or (args.pin and (safety_dump or code_root)):
+        logging.info("  - record what it replaces" + (f' with the note "{note}"' if note else "")
+                     + (", pinned (keep_backups never removes it)" if args.pin else ""))
     logging.info("  - stop the webserver during the restore")
     if code_root:
         logging.info(f"  - replace the code in {full_path} with {code_root} (the current code is kept next to it)")
@@ -665,7 +745,7 @@ def run_rollback(args, setup, pwd):
             release_before=version_before[0], version_before=version_before[1],
             release_after=MoodleVersionChecker(full_path, None, None).get_local_version()[0],
             rolled_back_to=record["timestamp"] if record else None,
-            succeeded=not failed_steps,
+            succeeded=not failed_steps, note=note, pinned=bool(args.pin),
         )
     if record_path:
         logging.info("Undo this rollback with: sudo python3 moodle_updater.py --rollback "
@@ -711,10 +791,12 @@ def main():
         config_template_path=os.path.join(pwd, 'config_template.ini'),
         non_interactive=non_interactive,
         dry_run=args.dry_run,
-        # A rollback must never pull and run new code first.
-        self_update=not args.rollback,
+        # A rollback, or changing a run, must never pull and run new code first.
+        self_update=not (args.rollback or run_command(args)),
     )
 
+    if run_command(args):
+        sys.exit(run_runs_command(args, setup, pwd))
     if args.rollback:
         sys.exit(run_rollback(args, setup, pwd))
 
@@ -933,6 +1015,16 @@ def main():
         moodle_maintenance_mode_flag = resolve_option(args.enable_maintenance_mode, "Enable Moodle Maintenance Mode during Moodle CLI Upgrade?", "y", non_interactive)
         force_continue = resolve_option(args.force_continue, "Auto-continue even if Moodle system check reports errors?", "n", non_interactive)
 
+    note = None
+    if dir_backup or db_dump:
+        note = ask_note(args, non_interactive, "Note for this backup")
+    elif args.note is not None or args.pin:
+        logging.warning("--note and --pin are kept with a backup or dump; this run makes neither, so they are ignored.")
+    if note:
+        logging.info(f'Note: "{note}"')
+    if args.pin and (dir_backup or db_dump):
+        logging.info("This run's backup and dump are pinned: keep_backups never removes them.")
+
     # Before anything is changed: a disk that fills up halfway through the backup,
     # dump or clone leaves the run failed and the server short of space.
     if dir_backup or git_clone or db_dump:
@@ -1070,8 +1162,10 @@ def main():
             release_before=version_before[0], version_before=version_before[1],
             release_after=MoodleVersionChecker(full_path, None, None).get_local_version()[0],
             repo=repo if git_clone else None, branch=branch if git_clone else None,
-            succeeded=not failed_steps,
+            succeeded=not failed_steps, note=note, pinned=bool(args.pin),
         )
+        if note:
+            logging.info(f'Note of this run: "{note}"')
 
     if keep_backups and (backup_manager.backup_folder or backup_manager.dump_file):
         if failed_steps:

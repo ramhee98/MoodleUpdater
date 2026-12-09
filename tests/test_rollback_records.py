@@ -119,7 +119,7 @@ def test_latest_still_means_the_newest_update(site):
 
 def test_interactive_default_is_the_newest_update(site):
     assert _rollback(site, *ROLLBACK).returncode == 0
-    result = _rollback(site, "--rollback", input="\nmoodle\n")
+    result = _rollback(site, "--rollback", input="\n\nmoodle\n")
     out = _out(result)
     assert result.returncode == 0, out
     assert "Choose a run [2]:" in result.stdout

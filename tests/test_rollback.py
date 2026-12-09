@@ -149,13 +149,13 @@ def test_full_rollback(updated_site):
 
 def test_interactive_rollback_needs_the_database_name(updated_site):
     site = updated_site
-    result = site.run("--rollback", input="1\nwrong\n")
+    result = site.run("--rollback", input="1\n\nwrong\n")
     assert result.returncode == 1
     assert "Rollback canceled; nothing was changed" in _out(result)
     assert site.live_version() == NEW_VERSION
     assert site.calls("systemctl") == [] and site.calls("mariadb-drop") == []
 
-    result = site.run("--rollback", input="1\nmoodle\n")
+    result = site.run("--rollback", input="1\n\nmoodle\n")
     assert result.returncode == 0, _out(result)
     assert "Available runs to roll back to:" in result.stdout
     assert site.live_version() == OLD_VERSION
@@ -444,7 +444,7 @@ def test_memory_ask_is_not_applied_without_a_terminal(big_server):
 def test_memory_ask_interactively(big_server, answer, applied):
     site, env = big_server
     _tuned(site, rollback_tune_db_memory="ask")
-    result = site.run("--rollback", input=f"1\n{answer}\nmoodle\n", **env)
+    result = site.run("--rollback", input=f"1\n{answer}\n\nmoodle\n", **env)
     out = _out(result)
     assert result.returncode == 0, out
     assert "Temporarily raise innodb_buffer_pool_size 128M -> 10G, innodb_log_file_size 96M -> 1G" in out
@@ -455,7 +455,7 @@ def test_memory_ask_interactively(big_server, answer, applied):
 def test_memory_false_only_recommends(big_server):
     site, env = big_server
     _tuned(site, rollback_tune_db_memory="False")
-    result = site.run("--rollback", input="1\nmoodle\n", **env)
+    result = site.run("--rollback", input="1\n\nmoodle\n", **env)
     out = _out(result)
     assert result.returncode == 0, out
     assert "Temporarily raise" not in out

@@ -8,8 +8,11 @@ import json
 import logging
 import os
 import re
+import tempfile
+import unicodedata
 
 RECORD_FORMAT = 1
+NOTE_MAX = 200
 TIMESTAMP_RE = r"\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2}"
 
 
@@ -74,3 +77,64 @@ def record_points_to_something(record, gone=()):
         if path and path not in gone and os.path.lexists(path):
             return True
     return False
+
+
+def clean_note(text):
+    """A note as one plain line: control and format characters (terminal escape
+    codes, newlines) become spaces, whitespace is collapsed, at most NOTE_MAX
+    characters. None if nothing is left."""
+    if text is None:
+        return None
+    chars = [" " if unicodedata.category(c).startswith("C") else c for c in str(text)]
+    note = " ".join("".join(chars).split())
+    if len(note) > NOTE_MAX:
+        logging.warning(f"The note was cut to {NOTE_MAX} characters.")
+        note = note[:NOTE_MAX].rstrip()
+    return note or None
+
+
+def update_run_record(record_path, **fields):
+    """Rewrite a record with fields changed (a value of None removes the field).
+    Atomic: a new private file in the same folder replaces the record, which must be
+    a regular file, not a symlink. Returns True on success (logged otherwise)."""
+    try:
+        if os.path.islink(record_path) or not os.path.isfile(record_path):
+            raise OSError(f"{record_path} is not a regular file")
+        with open(record_path) as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise ValueError("not a run record")
+        for key, value in fields.items():
+            if value is None:
+                data.pop(key, None)
+            else:
+                data[key] = value
+        data.pop("record_path", None)
+        fd, temp = tempfile.mkstemp(prefix=".run_record_", suffix=".tmp", dir=os.path.dirname(record_path))
+        try:
+            with os.fdopen(fd, "w") as f:  # mkstemp: mode 0600, O_EXCL
+                json.dump(data, f, indent=2)
+                f.write("\n")
+            os.replace(temp, record_path)
+        except BaseException:
+            try:
+                os.remove(temp)
+            except OSError:
+                pass
+            raise
+    except (OSError, ValueError) as e:
+        logging.error(f"Could not update the run record {record_path}: {e}")
+        return False
+    return True
+
+
+def pinned_paths(records):
+    """Real paths of the backups and dumps that pinned records name (keep_backups
+    leaves them alone)."""
+    paths = set()
+    for record in records:
+        if record.get("pinned"):
+            for key in ("backup_folder", "dump_file", "late_dump_file"):
+                if record.get(key):
+                    paths.add(os.path.realpath(record[key]))
+    return paths

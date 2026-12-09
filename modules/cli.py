@@ -53,6 +53,22 @@ def build_parser():
                              "the target version requires (default: False)")
     parser.add_argument("--dry-run", action="store_true",
                         help="Run in dry run mode, no changes are made and root is not required (default: False)")
+    parser.add_argument("--note", metavar="TEXT",
+                        help="Why this backup is made, stored with the run and shown in the run list (asked "
+                             "interactively when a backup or dump is made; one line, at most 200 characters)")
+    parser.add_argument("--pin", action="store_true",
+                        help="Keep this run's backup and dump: keep_backups never removes or counts them "
+                             "(default: False)")
+    runs = parser.add_argument_group(
+        "runs", "Look at or change earlier runs without updating or rolling back.")
+    runs.add_argument("--list-runs", action="store_true",
+                      help="List the runs with their backups, dumps, notes, pins and sizes")
+    runs.add_argument("--pin-run", metavar="TIMESTAMP",
+                      help="Pin an earlier run (with --note, also set its note)")
+    runs.add_argument("--unpin-run", metavar="TIMESTAMP",
+                      help="Unpin an earlier run (with --note, also set its note)")
+    runs.add_argument("--note-run", metavar="TIMESTAMP",
+                      help="Set the note of an earlier run to --note (--note \"\" removes it)")
     rollback = parser.add_argument_group(
         "rollback", "Restore the code and database of an earlier run. Only works if allow_rollback = True is set "
                     "in config.ini, and cannot be combined with the update options.")
@@ -86,6 +102,7 @@ def build_parser():
 UPDATE_OPTIONS = ("directory_backup", "db_dump", "git_clone", "moodle_cli_upgrade", "enable_maintenance_mode",
                   "force_continue", "restart_webserver", "restart_database", "full_backup", "sync_submodules_off",
                   "restore_submodules", "restore_plugins", "restore_plugins_manual", "skip_requirements_check")
+RUN_COMMANDS = ("list_runs", "pin_run", "unpin_run", "note_run")
 ROLLBACK_OPTIONS = ("rollback_run", "rollback_backup", "rollback_dump", "rollback_code_only", "rollback_db_only",
                     "rollback_no_safety_dump", "rollback_skip_late", "rollback_rename_db",
                     "rollback_backup_config")
@@ -95,8 +112,29 @@ def _flag(name):
     return "--" + name.replace("_", "-")
 
 
+def run_command(args):
+    """The runs command given (--list-runs, --pin-run, --unpin-run, --note-run), or None."""
+    for name in RUN_COMMANDS:
+        if getattr(args, name):
+            return name
+    return None
+
+
 def validate_args(args, parser):
     """Reject option combinations that are contradictory (exits with code 2)."""
+    commands = [_flag(name) for name in RUN_COMMANDS if getattr(args, name)]
+    if commands:
+        if len(commands) > 1:
+            parser.error(f"{', '.join(commands)} exclude each other")
+        others = [_flag(name) for name in UPDATE_OPTIONS + ROLLBACK_OPTIONS + ("rollback", "pin", "dry_run")
+                  if getattr(args, name)]
+        if others:
+            parser.error(f"{commands[0]} cannot be combined with {', '.join(others)}")
+        if args.note is not None and args.list_runs:
+            parser.error("--list-runs does not take --note")
+        if args.note_run and args.note is None:
+            parser.error("--note-run needs --note \"text\" (--note \"\" removes the note)")
+        return args
     if args.rollback:
         update = [_flag(name) for name in UPDATE_OPTIONS if getattr(args, name)]
         if update:

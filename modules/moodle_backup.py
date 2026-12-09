@@ -16,7 +16,7 @@ from modules.late_tables import (
     existing_tables, ids_line, late_path, main_header, next_ids, supports_ignore_table_data,
 )
 from modules.moodle_version import MoodleVersionChecker
-from modules.run_records import load_run_records, record_points_to_something
+from modules.run_records import load_run_records, pinned_paths, record_points_to_something
 from modules.system_monitor import SystemMonitor
 
 # Default mode for config.php when the original's mode is unknown: owner rw, group r.
@@ -233,6 +233,7 @@ class MoodleBackupManager:
         removed = []
         if keep < 1:
             return removed
+        self._start_pruning()
         if self.backup_folder:
             backup_type = "full" if "_bak_full_" in os.path.basename(self.backup_folder) else "partial"
             pattern = re.compile(rf"^{re.escape(self.moodle)}_bak_{backup_type}_({_TIMESTAMP_RE})$")
@@ -243,7 +244,20 @@ class MoodleBackupManager:
             removed += dumps + self._remove_late_companions(dumps)
         if removed:
             removed += self._prune_orphan_records(removed)
+        self._log_pinned()
         return removed
+
+    def _start_pruning(self):
+        """Read which backups are pinned (never pruned, not counted) before pruning."""
+        self._pinned = pinned_paths(load_run_records(self.folder_backup_path, self.moodle))
+        self._pinned_kept = []
+
+    def _log_pinned(self):
+        if self._pinned_kept:
+            size = sum(tree_size(path) if os.path.isdir(path) else os.path.getsize(path)
+                       for path in self._pinned_kept)
+            logging.info(f"{len(self._pinned_kept)} pinned backup(s) kept ({size / 1024 ** 3:.1f} GB), "
+                         "not counted by keep_backups.")
 
     def prune_rollback_backups(self, keep, aside_path=None, dbname=None):
         """Delete all but the newest `keep` of what rollbacks left behind: replaced
@@ -254,6 +268,7 @@ class MoodleBackupManager:
         removed = []
         if keep < 1:
             return removed
+        self._start_pruning()
         if aside_path:
             pattern = re.compile(rf"^\.{re.escape(self.moodle)}_rolledback_({_TIMESTAMP_RE})$")
             removed += self._prune(self.path, pattern, keep, os.path.isdir, aside_path)
@@ -263,6 +278,7 @@ class MoodleBackupManager:
             removed += dumps + self._remove_late_companions(dumps)
         if removed:
             removed += self._prune_orphan_records(removed)
+        self._log_pinned()
         return removed
 
     def _remove_late_companions(self, dumps):
@@ -306,7 +322,8 @@ class MoodleBackupManager:
 
     def _prune(self, directory, pattern, keep, is_kind, current):
         """Remove the entries of directory matching pattern, except the newest `keep`
-        (ordered by the timestamp and counter in their name)."""
+        (ordered by the timestamp and counter in their name). Pinned entries are
+        neither removed nor counted."""
         try:
             names = os.listdir(directory)
         except OSError as e:
@@ -317,6 +334,9 @@ class MoodleBackupManager:
             match = pattern.match(name)
             path = os.path.join(directory, name)
             if match and not os.path.islink(path) and is_kind(path):
+                if os.path.realpath(path) in getattr(self, "_pinned", ()):
+                    self._pinned_kept.append(path)
+                    continue
                 counter = int(match.group(2)) if match.re.groups > 1 and match.group(2) else 0
                 candidates.append(((match.group(1), counter), path))
         candidates.sort(reverse=True)

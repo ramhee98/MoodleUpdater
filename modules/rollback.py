@@ -18,7 +18,7 @@ from modules.moodle_version import MoodleVersionChecker
 from modules.db_tuning import LOCAL_HOSTS
 from modules.late_tables import set_next_ids_sql
 from modules.parallel_import import index_sort_warning, load_dump, load_dump_single
-from modules.run_records import load_run_records
+from modules.run_records import clean_note, load_run_records
 
 # Written by mysqldump/mariadb-dump as the last line of a complete dump.
 DUMP_COMPLETED_MARKER = "-- Dump completed"
@@ -167,6 +167,11 @@ def describe_record(record, now=None):
         status = f"  [before rollback to {target}" + ("" if record.get("succeeded") else ", rollback failed") + "]"
     else:
         status = "" if record.get("succeeded") else "  [update failed]"
+    if record.get("pinned"):
+        status += "  [pinned]"
+    note = clean_note(record.get("note")) if isinstance(record.get("note"), str) else None
+    if note:
+        status += f'  "{note}"'
     return f"{when}  {versions}  {' + '.join(contents)}  ({_age(record['timestamp'], now)}){status}"
 
 

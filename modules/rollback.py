@@ -154,7 +154,8 @@ def describe_record(record, now=None):
         when = record["timestamp"]
     contents = []
     if record.get("backup_folder"):
-        contents.append(f"{record.get('backup_type') or 'directory'} backup")
+        contents.append(f"{record.get('backup_type') or 'directory'} backup"
+                        + (" without files" if record.get("without_files") else ""))
     if record.get("dump_file"):
         skipped = record.get("skipped_tables")
         contents.append(f"dump without the rows of {len(skipped)} table(s)" if isinstance(skipped, list) and skipped

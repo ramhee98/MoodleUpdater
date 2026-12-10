@@ -39,6 +39,9 @@ def build_parser():
     parser.add_argument("--full-backup", action="store_true",
                         help="Backup entire folder (containing moodle, moodledata, and data) (default: False) "
                              "(used only if --directory-backup is set)")
+    parser.add_argument("--full-backup-without-files", action="store_true",
+                        help="Leave the uploaded files (moodledata/filedir) out of the full backup, e.g. for a copy "
+                             "to a test server (default: False) (needs --full-backup)")
     parser.add_argument("--sync-submodules-off", action="store_true",
                         help="Disable syncing and updating of all submodules (default: False)")
     parser.add_argument("--restore-submodules", action="store_true",
@@ -109,7 +112,7 @@ def build_parser():
 UPDATE_OPTIONS = ("directory_backup", "db_dump", "git_clone", "moodle_cli_upgrade", "enable_maintenance_mode",
                   "force_continue", "restart_webserver", "restart_database", "full_backup", "sync_submodules_off",
                   "restore_submodules", "restore_plugins", "restore_plugins_manual", "skip_requirements_check",
-                  "dump_skip_tables")
+                  "dump_skip_tables", "full_backup_without_files")
 RUN_COMMANDS = ("list_runs", "pin_run", "unpin_run", "note_run", "delete_run")
 ROLLBACK_OPTIONS = ("rollback_run", "rollback_backup", "rollback_dump", "rollback_code_only", "rollback_db_only",
                     "rollback_no_safety_dump", "rollback_skip_late", "rollback_rename_db",

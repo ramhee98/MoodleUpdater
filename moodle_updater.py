@@ -24,7 +24,9 @@ from modules.application_setup import ApplicationSetup
 from modules.cli import parse_args, resolve_option, run_command
 from modules.db_tools import check_db_connection, resolve_db_tool
 from modules.disk_space import check_disk_space
-from modules.moodle_backup import DEFAULT_CONFIG_PHP_MODE, MoodleBackupManager, is_within, tree_size
+from modules.moodle_backup import (
+    DEFAULT_CONFIG_PHP_MODE, DEFAULT_DATA_EXCLUDES, MoodleBackupManager, is_within, parse_backup_excludes, tree_size,
+)
 from modules.config_manager import SEPARATOR, ConfigManager
 from modules.moodle_version import MoodleVersionChecker
 from modules.requirements import (branch_version, check_requirements, get_db_server_version, get_php_version,
@@ -298,6 +300,39 @@ def read_table_prefix(config, configphppath):
     if ConfigManager.get_bool(config, 'database', 'read_db_from_config', fallback=True):
         return ConfigManager.read_moodle_config(configphppath).get('prefix')
     return config.get('database', 'db_prefix', fallback='mdl_').strip()
+
+
+def read_full_backup_excludes(config):
+    """(full_backup_exclude, full_backup_exclude_data) as pattern lists, or None
+    (logged) if one is invalid. A missing setting means its default."""
+    result = []
+    for key, default in (("full_backup_exclude", ""),
+                         ("full_backup_exclude_data", ", ".join(DEFAULT_DATA_EXCLUDES))):
+        value = config.get('settings', key, fallback=None)
+        try:
+            result.append(parse_backup_excludes(default if value is None else value))
+        except ValueError as e:
+            logging.error(f"{key}: {e}. Nothing was changed.")
+            return None
+    return tuple(result)
+
+
+def find_dataroot(configphppath, path):
+    """moodledata: $CFG->dataroot from config.php, else <path>/moodledata if it
+    exists (logged as a guess), else None (logged)."""
+    dataroot = ConfigManager.read_moodle_config(configphppath).get('dataroot') \
+        if os.path.isfile(configphppath) else None
+    if dataroot:
+        if os.path.islink(dataroot.rstrip("/")):
+            logging.info(f"moodledata {dataroot} is a symlink to {os.path.realpath(dataroot)}.")
+        return dataroot
+    guess = os.path.join(path, "moodledata")
+    if os.path.isdir(guess):
+        logging.warning(f"Could not read $CFG->dataroot from {configphppath}; assuming moodledata is {guess}.")
+        return guess
+    logging.warning(f"Could not read $CFG->dataroot from {configphppath} and there is no {guess}: the full "
+                    "backup contains no moodledata.")
+    return None
 
 
 def _check_skip_tables(tables, db, dry_run):
@@ -1038,8 +1073,27 @@ def main():
 
     # Directory backup process
     full_backup = False
+    without_files = False
     if dir_backup:
         full_backup = resolve_option(args.full_backup, "Backup entire folder (containing moodle, moodledata, and data)?", "n", non_interactive)
+    if full_backup:
+        excludes = read_full_backup_excludes(config)
+        if excludes is None:
+            sys.exit(1)
+        without_files = resolve_option(
+            args.full_backup_without_files,
+            "Leave out the uploaded files (moodledata/filedir)? A restore from this backup then has no files.",
+            "n", non_interactive)
+        dataroot = find_dataroot(configphppath, path)
+        backup_manager.configure_full_backup(dataroot, *excludes, without_files=without_files)
+        if without_files:
+            logging.warning("The full backup leaves out the uploaded files (moodledata/filedir): a restore from it "
+                            "has no files.")
+    elif args.full_backup_without_files:
+        if dir_backup:
+            logging.error("--full-backup-without-files needs --full-backup. Nothing was changed.")
+            sys.exit(1)
+        logging.warning("--full-backup-without-files has no effect without a directory backup; ignoring it.")
 
     # Database dump process
     late_tables, skip_tables = [], []
@@ -1334,6 +1388,8 @@ def main():
             repo=repo if git_clone else None, branch=branch if git_clone else None,
             succeeded=not failed_steps, note=note, pinned=bool(args.pin),
             skipped_tables=skip_tables if backup_manager.dump_file and skip_tables else None,
+            without_files=True if backup_manager.backup_folder and full_backup and without_files else None,
+            data_source=backup_manager.data_source,
         )
         if note:
             logging.info(f'Note of this run: "{note}"')

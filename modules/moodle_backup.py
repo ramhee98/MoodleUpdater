@@ -1,3 +1,4 @@
+import fnmatch
 import os
 import queue
 import re
@@ -52,14 +53,53 @@ def tree_size(path):
     return total
 
 
-# Regenerable moodledata folders a full backup leaves out (relative to path).
-FULL_BACKUP_EXCLUDES = (
-    'moodledata/cache',
-    'moodledata/localcache',
-    'moodledata/sessions',
-    'moodledata/temp',
-    'moodledata/trashdir',
-)
+# moodledata folders a full backup leaves out by default (full_backup_exclude_data,
+# relative to $CFG->dataroot): Moodle rebuilds them, or a restore never needs them.
+DEFAULT_DATA_EXCLUDES = ("cache", "localcache", "sessions", "temp", "trashdir", "lock", "antivirus_quarantine")
+# The uploaded files, left out by --full-backup-without-files.
+FILEDIR = "filedir"
+
+
+def parse_backup_excludes(value):
+    """Patterns from a full_backup_exclude* setting: comma separated paths relative
+    to their root, rsync globs allowed. Raises ValueError for an absolute path, '..',
+    '.' or an empty path segment, so a typo can never exclude more than meant."""
+    patterns = []
+    for item in (value or "").split(","):
+        item = item.strip()
+        if not item:
+            continue
+        if item.startswith("/"):
+            raise ValueError(f"{item!r} must be relative, not absolute")
+        segments = item.rstrip("/").split("/")
+        if any(segment in ("", ".", "..") for segment in segments):
+            raise ValueError(f"{item!r} has an empty, '.' or '..' part")
+        patterns.append("/".join(segments))
+    return patterns
+
+
+def _excluded(rel, patterns):
+    """True if the path rel ('/a/b', relative to the transfer root) matches an
+    anchored exclude pattern, as rsync --exclude /pattern would."""
+    return any(fnmatch.fnmatchcase(rel, pattern) for pattern in patterns)
+
+
+def _walk_size(root, patterns):
+    """Bytes below root, skipping what the anchored exclude patterns match."""
+    root = os.path.realpath(root)
+    total = 0
+    for current, dirs, files in os.walk(root):
+        rel = os.path.relpath(current, root)
+        base = "" if rel == "." else "/" + rel
+        dirs[:] = [d for d in dirs if not _excluded(f"{base}/{d}", patterns)]
+        for name in files:
+            if _excluded(f"{base}/{name}", patterns):
+                continue
+            try:
+                total += os.lstat(os.path.join(current, name)).st_size
+            except OSError:
+                pass
+    return total
 
 # Timestamp format used in backup folder and dump file names (time.strftime).
 _TIMESTAMP_RE = r"\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2}"
@@ -98,6 +138,15 @@ class MoodleBackupManager:
         self.late_dump_file = None
         # Staging directory holding the prepared clone until commit_clone() swaps it in
         self.staged_clone = None
+        # What a full backup copies (configure_full_backup): moodledata ($CFG->dataroot;
+        # None: <path>/moodledata if it exists), what to leave out of path and of
+        # moodledata, and whether to leave out the uploaded files.
+        self.data_root = None
+        self.path_excludes = []
+        self.data_excludes = list(DEFAULT_DATA_EXCLUDES)
+        self.without_files = False
+        # moodledata a full backup of this run copied from outside path, if any
+        self.data_source = None
         # Set when a failed swap could not put the previous code back
         self.live_tree_missing = False
         self.runtime_backup = None
@@ -152,15 +201,27 @@ class MoodleBackupManager:
         name = f"{self.moodle}_bak_{backup_type}_{timestamp}"
         backup_folder = os.path.join(self.folder_backup_path, name)
 
-        exclude_args = [
-            *(arg for excluded in FULL_BACKUP_EXCLUDES for arg in ('--exclude', excluded)),
-            *self._own_output_excludes(source_path),
-        ] if full_backup else []
+        exclude_args, data_transfer = [], None
+        if full_backup:
+            patterns, data_transfer = self._full_backup_patterns()
+            exclude_args = [arg for pattern in patterns for arg in ('--exclude', pattern)]
+            if data_transfer and not os.path.isdir(data_transfer[0]):
+                logging.error(f"Backup failed: moodledata {data_transfer[0]} is not a directory.")
+                return False
 
-        logging.info(f"Starting {backup_type} backup from {source_path} to {backup_folder}")
+        logging.info(f"Starting {backup_type} backup from {source_path} to {backup_folder}"
+                     + (" without the uploaded files (moodledata/filedir)" if full_backup and self.without_files
+                        else ""))
+        data_args = []
+        if data_transfer:
+            data_args = [arg for pattern in data_transfer[1] for arg in ('--exclude', pattern)]
+            logging.info(f"moodledata is outside {self.path}: {data_transfer[0]} is copied to the backup's moodledata.")
 
         if self.dry_run:
             logging.info(f"[Dry Run] Would run: rsync -a {' '.join(exclude_args)} {source_path} {backup_folder}")
+            if data_transfer:
+                logging.info(f"[Dry Run] Would run: rsync -a {' '.join(data_args)} "
+                             f"{os.path.join(data_transfer[0], '')} {os.path.join(backup_folder, 'moodledata')}")
             self.backup_folder = backup_folder
             self.runtime_backup = 0
             return True
@@ -178,6 +239,12 @@ class MoodleBackupManager:
             # -a keeps symlinks, permissions, ownership and timestamps so the
             # backup can be restored as-is (-r alone silently skips symlinks).
             subprocess.run(['rsync', '-a', *exclude_args, source_path, staged], check=True)
+            if data_transfer:
+                target = os.path.join(staged, "moodledata")
+                if os.path.lexists(target):  # path has a moodledata folder of its own
+                    target = os.path.join(staged, "moodledata-dataroot")
+                subprocess.run(['rsync', '-a', *data_args, os.path.join(data_transfer[0], ''), target], check=True)
+                self.data_source = data_transfer[0]
             os.chmod(staged, 0o700)
             os.rename(staged, backup_folder)
             os.rmdir(container)
@@ -199,32 +266,47 @@ class MoodleBackupManager:
         return success
 
     def estimate_backup_size(self, full_backup):
-        """Bytes a directory backup will copy, skipping what dir_backup() excludes:
-        the regenerable moodledata folders and this tool's own backups, dumps and
-        work folders."""
-        source = self.path if full_backup else self.clone_path
+        """Bytes a directory backup will copy, skipping exactly what dir_backup()
+        excludes (the same patterns)."""
         if not full_backup:
-            return tree_size(source)
-        source = os.path.realpath(source)
-        skip_dirs = {os.path.realpath(os.path.join(source, excluded)) for excluded in FULL_BACKUP_EXCLUDES}
-        backup_dir = os.path.realpath(self.folder_backup_path)
-        dump_dir = os.path.realpath(self.db_dump_path) if self.db_dump_path else None
-        backup_prefix = f"{self.moodle}_bak_"
-        work_dir = os.path.realpath(self.path)
-        work_prefixes = self._work_dir_prefixes()
-        total = 0
-        for root, dirs, files in os.walk(source):
-            dirs[:] = [d for d in dirs if os.path.join(root, d) not in skip_dirs
-                       and not (root == backup_dir and d.startswith(backup_prefix))
-                       and not (root == work_dir and d.startswith(work_prefixes))]
-            for name in files:
-                if root == dump_dir and name.endswith(".sql"):
-                    continue
-                try:
-                    total += os.lstat(os.path.join(root, name)).st_size
-                except OSError:
-                    pass
+            return tree_size(self.clone_path)
+        patterns, data_transfer = self._full_backup_patterns()
+        total = _walk_size(self.path, patterns)
+        if data_transfer and os.path.isdir(data_transfer[0]):
+            total += _walk_size(*data_transfer)
         return total
+
+    def configure_full_backup(self, data_root, path_excludes, data_excludes, without_files=False):
+        """What a full backup copies: data_root is $CFG->dataroot (None: <path>/moodledata
+        if it exists); the excludes are relative patterns (parse_backup_excludes)."""
+        self.data_root = os.path.realpath(data_root) if data_root else None
+        self.path_excludes = list(path_excludes)
+        self.data_excludes = list(data_excludes)
+        self.without_files = without_files
+
+    def _resolved_data_root(self):
+        if self.data_root:
+            return self.data_root
+        guess = os.path.join(self.path, "moodledata")
+        return os.path.realpath(guess) if os.path.isdir(guess) else None
+
+    def _full_backup_patterns(self):
+        """(anchored exclude patterns for copying path, (data_root, patterns) for a
+        second copy of moodledata when it lies outside path, else None)."""
+        path_root = os.path.realpath(self.path)
+        patterns = ["/" + pattern for pattern in self.path_excludes]
+        own = self._own_output_excludes(os.path.join(self.path, ""))
+        patterns += own[1::2]
+        data = list(self.data_excludes) + ([FILEDIR] if self.without_files else [])
+        data_root = self._resolved_data_root()
+        if data_root is None:
+            return patterns, None
+        if is_within(data_root, path_root):
+            rel = os.path.relpath(data_root, path_root)
+            prefix = "" if rel == "." else "/" + rel
+            return patterns + [f"{prefix}/{pattern}" for pattern in data], None
+        data_own = self._own_output_excludes(os.path.join(data_root, ""))
+        return patterns, (data_root, ["/" + pattern for pattern in data] + data_own[1::2])
 
     def prune_old_backups(self, keep, dbname=None):
         """Delete all but the newest `keep` directory backups and DB dumps.

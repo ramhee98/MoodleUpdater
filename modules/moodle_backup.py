@@ -104,6 +104,30 @@ def _walk_size(root, patterns):
 # Timestamp format used in backup folder and dump file names (time.strftime).
 _TIMESTAMP_RE = r"\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2}"
 
+# A row of checks.php's table with a failing status, e.g. "    ERROR | Router (core_router)".
+# The status words and the check id in brackets are the same in every language.
+_FAILED_CHECK_RE = re.compile(r"^\s*(CRITICAL|ERROR|UNKNOWN)\s*\|.*\(([A-Za-z0-9_]+)\)\s*$")
+# Fails before every upgrade: the new code is in place, so an upgrade is pending.
+UPGRADE_PENDING_CHECK = "core_upgradecheck"
+CHECK_ID_RE = re.compile(r"^[A-Za-z0-9_]+$")
+
+
+def failed_check_ids(output):
+    """Ids of the checks that checks.php's output lists as CRITICAL, ERROR or UNKNOWN."""
+    return {match.group(2) for match in map(_FAILED_CHECK_RE.match, output.splitlines()) if match}
+
+
+def parse_ignore_checks(value):
+    """ignore_checks: comma separated check ids. ValueError for anything else."""
+    ids = [part.strip() for part in value.split(",") if part.strip()]
+    for check in ids:
+        if not CHECK_ID_RE.match(check):
+            raise ValueError(f"{check!r} is not a check id (letters, digits and _ only, e.g. core_router)")
+    if UPGRADE_PENDING_CHECK in ids:
+        raise ValueError(f"{UPGRADE_PENDING_CHECK} cannot be ignored: after the upgrade it means the upgrade "
+                         "did not finish (before it, it is always ignored)")
+    return set(ids)
+
 
 def _unique_path(path, also=None):
     """path, or path with a -1, -2, ... suffix before the extension if it exists (or,
@@ -161,6 +185,9 @@ class MoodleBackupManager:
         self.upgrade_failed = False
         self.upgrade_error_details = []
         self.maintenance_disable_failed = False
+        # ignore_checks from config.ini, and the checks that already failed before the upgrade
+        self.ignore_checks = set()
+        self.checks_failing_before = set()
         # Track plugin restore results
         self.runtime_restore_plugins = None
         self.restored_plugins = []
@@ -1315,10 +1342,14 @@ class MoodleBackupManager:
     # checks.php exit codes (NRPE convention, see admin/cli/checks.php)
     CHECK_STATUS = {0: "OK", 1: "WARNING", 2: "CRITICAL", 3: "UNKNOWN"}
 
-    def _check_has_errors(self, phase):
-        """Run checks.php and return True if it reported an error or could not run.
-        Exit code 1 (warnings) is not an error; 2 (error/critical), 3 (unknown) and
-        anything else (PHP failure) are."""
+    def _check_has_errors(self, phase, before_upgrade=False):
+        """Run checks.php and return True if it reported an error that counts or could
+        not run. Exit code 1 (warnings) is not an error. With 2 (error/critical) or 3
+        (unknown), the failing checks are read from the table: ignore_checks never
+        count; before the upgrade core_upgradecheck does not count (the new code is
+        in place, so an upgrade is always pending); after it, checks that already
+        failed before the upgrade do not count. Any other exit code (PHP failure), or
+        an error without a readable check id, counts."""
         script = os.path.join(self.path, self.moodle, "admin/cli/checks.php")
         if not os.path.isfile(script):
             logging.critical(f"Moodle system check ({phase}) cannot run: {script} not found.")
@@ -1341,11 +1372,33 @@ class MoodleBackupManager:
             logging.error(formatted_message)
         if result.stderr.strip():
             logging.warning(f"checks.php stderr: {result.stderr.strip()}")
-        if result.returncode not in (0, 1):
-            logging.critical(f"Moodle system check ({phase}) failed with exit code {result.returncode}"
-                             f" ({status or 'checks.php did not run correctly'})")
+        if result.returncode in (0, 1):
+            return False
+        failed = failed_check_ids(output) if result.returncode in (2, 3) else set()
+        if before_upgrade:
+            self.checks_failing_before = set(failed)
+        if failed:
+            expected = {UPGRADE_PENDING_CHECK} if before_upgrade else self.checks_failing_before - {UPGRADE_PENDING_CHECK}
+            not_counted = []
+            for check in sorted(failed):
+                if check in self.ignore_checks:
+                    not_counted.append(f"{check} (ignore_checks)")
+                elif check in expected:
+                    not_counted.append(f"{check} (an upgrade is pending)" if before_upgrade
+                                       else f"{check} (already failing before the upgrade)")
+            counted = sorted(check for check in failed
+                             if check not in self.ignore_checks and check not in expected)
+            if not_counted:
+                logging.warning(f"Moodle system check ({phase}): not counted as errors: {', '.join(not_counted)}.")
+            if not counted:
+                logging.info(f"Moodle system check ({phase}): no other errors.")
+                return False
+            logging.critical(f"Moodle system check ({phase}) failed: {', '.join(counted)}"
+                             + ("" if before_upgrade else " (not failing before the upgrade)") + ".")
             return True
-        return False
+        logging.critical(f"Moodle system check ({phase}) failed with exit code {result.returncode}"
+                         f" ({status or 'checks.php did not run correctly'})")
+        return True
 
     def run_moodle_check(self, before_upgrade=True, force_continue=False):
         """Run Moodle system check before or after upgrades.
@@ -1356,7 +1409,7 @@ class MoodleBackupManager:
         phase = "before upgrade" if before_upgrade else "after upgrade"
         logging.info(f"Running Moodle system check ({phase})...")
         logging.info(SEPARATOR)
-        error = self._check_has_errors(phase)
+        error = self._check_has_errors(phase, before_upgrade)
         logging.info(SEPARATOR)
         logging.info("Finished Moodle system check")
 

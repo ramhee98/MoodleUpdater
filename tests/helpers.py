@@ -51,6 +51,16 @@ if script == "checks.php":
     code = int(codes[min(count, len(codes) - 1)])
     print({0: "OK: All 'status' checks OK", 1: "WARNING: Something (ref)",
            2: "CRITICAL: Something (ref)", 3: "UNKNOWN: Something (ref)"}.get(code, ""))
+    # FAKE_CHECKS_FAILING: the failing check ids of each call, e.g. "core_upgradecheck,core_router;core_router"
+    calls = os.environ.get("FAKE_CHECKS_FAILING")
+    if calls is not None:
+        calls = calls.split(";")
+        print("   Status | Check")
+        print("----------+------------------------------------------")
+        for check in filter(None, calls[min(count, len(calls) - 1)].split(",")):
+            print(f"    ERROR | Some check ({check})")
+            print("          |     Details of the check")
+        print("  WARNING | A warning (theme_boost_union_recommendations)")
     if os.environ.get("FAKE_CHECKS_STDERR"):
         print(os.environ["FAKE_CHECKS_STDERR"], file=sys.stderr)
     sys.exit(code)

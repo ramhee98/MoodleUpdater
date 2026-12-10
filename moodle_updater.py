@@ -25,7 +25,7 @@ from modules.cli import parse_args, resolve_option, run_command
 from modules.db_tools import check_db_connection, resolve_db_tool
 from modules.disk_space import check_disk_space
 from modules.moodle_backup import (
-    DEFAULT_CONFIG_PHP_MODE, DEFAULT_DATA_EXCLUDES, FILEDIR, MoodleBackupManager, is_within, parse_backup_excludes, tree_size,
+    DEFAULT_CONFIG_PHP_MODE, DEFAULT_DATA_EXCLUDES, FILEDIR, MoodleBackupManager, parse_ignore_checks, is_within, parse_backup_excludes, tree_size,
 )
 from modules.config_manager import SEPARATOR, ConfigManager
 from modules.moodle_version import MoodleVersionChecker
@@ -315,6 +315,15 @@ def read_full_backup_excludes(config):
             logging.error(f"{key}: {e}. Nothing was changed.")
             return None
     return tuple(result)
+
+
+def read_ignore_checks(config):
+    """ignore_checks as a set of check ids, or None (logged) if invalid."""
+    try:
+        return parse_ignore_checks(config.get('settings', 'ignore_checks', fallback=''))
+    except ValueError as e:
+        logging.error(f"ignore_checks: {e}. Nothing was changed.")
+        return None
 
 
 def find_dataroot(configphppath, path):
@@ -740,6 +749,10 @@ def run_rollback(args, setup, pwd):
         path=path, moodle=moodle, folder_backup_path=folder_backup_path, dry_run=dry_run,
         non_interactive=non_interactive, php_cli_user=config.get('settings', 'php_cli_user', fallback='').strip(),
         db_dump_path=db_dump_path)
+    ignore_checks = read_ignore_checks(config)
+    if ignore_checks is None:
+        sys.exit(1)
+    backup_manager.ignore_checks = ignore_checks
 
     needs = []
     if code_root:
@@ -1051,6 +1064,10 @@ def main():
         # Always passed: earlier dumps there must stay out of full backups too.
         db_dump_path=db_dump_path,
     )
+    ignore_checks = read_ignore_checks(config)
+    if ignore_checks is None:
+        sys.exit(1)
+    backup_manager.ignore_checks = ignore_checks
 
     # Keep the lock object referenced for the whole run; closing it releases the lock.
     # A dry run changes nothing, so it neither needs nor creates a lock.

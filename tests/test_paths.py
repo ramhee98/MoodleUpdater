@@ -38,7 +38,24 @@ def test_full_backup_skips_own_backups_and_dumps(tmp_path):
     assert not any(name.startswith("moodle_bak_") for name in os.listdir(backup))
 
 
-def test_no_excludes_when_outputs_live_elsewhere(tmp_path):
+def test_only_work_folders_excluded_when_outputs_live_elsewhere(tmp_path):
     manager = MoodleBackupManager(str(tmp_path / "www"), "moodle", str(tmp_path / "backups"),
                                   db_dump_path=str(tmp_path / "dumps"))
-    assert manager._own_output_excludes(str(tmp_path / "www") + "/") == []
+    excludes = manager._own_output_excludes(str(tmp_path / "www") + "/")
+    assert excludes == ["--exclude", "/.moodle_rolledback_*", "--exclude", "/.moodle_rollback_*",
+                        "--exclude", "/.moodle_new_*", "--exclude", "/.moodle_old_*"]
+
+
+def test_full_backup_skips_work_folders(tmp_path):
+    www = tmp_path / "www"
+    (www / "moodle").mkdir(parents=True)
+    (www / "moodle" / "index.php").write_text("<?php")
+    for name in (".moodle_rolledback_2026-01-01-00-00-00", ".moodle_rollback_2026-01-01-00-00-00",
+                 ".moodle_new_2026-01-01-00-00-00", ".moodle_old_2026-01-01-00-00-00"):
+        (www / name).mkdir()
+        (www / name / "config.php").write_text("secret")
+    (www / ".moodle_notes").mkdir()  # not ours: copied
+    (tmp_path / "backups").mkdir()
+    manager = MoodleBackupManager(str(www), "moodle", str(tmp_path / "backups"))
+    assert manager.dir_backup(full_backup=True) is True
+    assert sorted(os.listdir(manager.backup_folder)) == [".moodle_notes", "moodle"]

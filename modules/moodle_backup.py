@@ -200,7 +200,8 @@ class MoodleBackupManager:
 
     def estimate_backup_size(self, full_backup):
         """Bytes a directory backup will copy, skipping what dir_backup() excludes:
-        the regenerable moodledata folders and this tool's own backups and dumps."""
+        the regenerable moodledata folders and this tool's own backups, dumps and
+        work folders."""
         source = self.path if full_backup else self.clone_path
         if not full_backup:
             return tree_size(source)
@@ -209,10 +210,13 @@ class MoodleBackupManager:
         backup_dir = os.path.realpath(self.folder_backup_path)
         dump_dir = os.path.realpath(self.db_dump_path) if self.db_dump_path else None
         backup_prefix = f"{self.moodle}_bak_"
+        work_dir = os.path.realpath(self.path)
+        work_prefixes = self._work_dir_prefixes()
         total = 0
         for root, dirs, files in os.walk(source):
             dirs[:] = [d for d in dirs if os.path.join(root, d) not in skip_dirs
-                       and not (root == backup_dir and d.startswith(backup_prefix))]
+                       and not (root == backup_dir and d.startswith(backup_prefix))
+                       and not (root == work_dir and d.startswith(work_prefixes))]
             for name in files:
                 if root == dump_dir and name.endswith(".sql"):
                     continue
@@ -360,13 +364,20 @@ class MoodleBackupManager:
                 logging.warning(f"Could not remove old backup {path}: {e}")
         return removed
 
+    def _work_dir_prefixes(self):
+        """Names of this tool's hidden folders next to the live code: code a rollback
+        replaced (.<moodle>_rolledback_), and what a crashed rollback copy
+        (.<moodle>_rollback_), clone (.<moodle>_new_) or swap (.<moodle>_old_) left."""
+        return tuple(f".{self.moodle}_{kind}_" for kind in ("rolledback", "rollback", "new", "old"))
+
     def _own_output_excludes(self, source_path):
-        """rsync excludes for this tool's own backups, dumps and lock file when they
-        live inside the backup source, so a full backup never copies earlier
-        backups or the dump that is being written in parallel."""
+        """rsync excludes for this tool's own backups, dumps, lock file and work
+        folders when they live inside the backup source, so a full backup never
+        copies earlier backups, replaced code or the dump being written in parallel."""
         excludes = []
         outputs = [(self.folder_backup_path, [f"{self.moodle}_bak_*", f"{self.moodle}_run_*.json",
-                                               f".moodle_updater_{self.moodle}.lock"])]
+                                               f".moodle_updater_{self.moodle}.lock"]),
+                   (self.path, [prefix + "*" for prefix in self._work_dir_prefixes()])]
         if self.db_dump_path:
             outputs.append((self.db_dump_path, ["*.sql"]))
         for location, patterns in outputs:

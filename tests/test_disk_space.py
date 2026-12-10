@@ -51,6 +51,9 @@ def test_full_backup_estimate_skips_what_rsync_excludes(tmp_path):
     _write(str(www / "moodle_bak_partial_2020-01-01-00-00-00" / "x"), 70000)
     _write(str(www / "db.sql"), 80000)
     _write(str(www / "notes.txt"), 10)
+    # Nor is code a rollback replaced, or what a crashed run left next to the live code.
+    _write(str(www / ".moodle_rolledback_2026-01-01-00-00-00" / "index.php"), 90000)
+    _write(str(www / ".moodle_new_2026-01-01-00-00-00" / "index.php"), 90000)
     manager = MoodleBackupManager(str(www), "moodle", str(www), db_dump_path=str(www))
     assert manager.estimate_backup_size(full_backup=True) == 1110
     assert manager.estimate_backup_size(full_backup=False) == 100

@@ -98,6 +98,12 @@ log("chown", *sys.argv[1:])
 sys.exit(1 if os.environ.get("FAKE_CHOWN_FAIL") else 0)
 ''',
     "mariadb-dump": '''
+if os.environ.get("FAKE_HANGUP_DURING_DUMP") and "--help" not in sys.argv and "--no-create-info" not in sys.argv:
+    # The SSH connection drops mid-dump: sudo relays SIGHUP to the script (our parent).
+    import signal
+    os.kill(os.getppid(), signal.SIGHUP)
+    time.sleep(0.5)
+    log("dump-survived-hangup")
 if sys.argv[1:] == ["--help"]:
     log("mariadb-dump-help")
     if not os.environ.get("FAKE_DUMP_NO_IGNORE_TABLE_DATA"):

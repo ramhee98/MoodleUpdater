@@ -20,6 +20,7 @@ except ImportError:  # Python built without it: plain input() still works
     pass
 
 # Modules
+from modules import child_processes  # noqa: E402 (also puts started programs in their own process group)
 from modules.application_setup import ApplicationSetup
 from modules.cli import parse_args, resolve_option, run_command
 from modules.db_tools import check_db_connection, resolve_db_tool
@@ -868,6 +869,7 @@ def run_rollback(args, setup, pwd):
         _instance_lock = acquire_instance_lock(full_path)  # noqa: F841 (held until exit)
 
     start_time = time.time()
+    child_processes.continue_after_hangup()
     version_before = MoodleVersionChecker(full_path, None, None).get_local_version()
     rollback = Rollback(path, moodle, dry_run, db, import_jobs, defer_indexes, rename_from=rename_from,
                         chown=chown, keep_live_config=not args.rollback_backup_config)
@@ -986,6 +988,7 @@ def main():
     args = parse_args()
     non_interactive = args.non_interactive
     pwd = os.path.dirname(os.path.abspath(__file__))
+    child_processes.forward_interrupts()
 
     # Initialize Application Setup
     setup = ApplicationSetup(
@@ -1299,6 +1302,7 @@ def main():
     start_time = time.time()
     run_timestamp = time.strftime('%Y-%m-%d-%H-%M-%S')
     logging.info(f"Started at {time.strftime('%Y-%m-%d %H:%M:%S')}")
+    child_processes.continue_after_hangup()
     version_before = MoodleVersionChecker(full_path, None, None).get_local_version()
 
     service_manager = ServiceManager(dry_run)  # Create an instance

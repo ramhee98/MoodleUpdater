@@ -9,6 +9,7 @@ import logging
 import shutil
 import subprocess
 import tempfile
+from modules import child_processes  # noqa: F401 (keep_terminal for subprocess)
 from modules.application_setup import ApplicationSetup
 from modules.config_manager import SEPARATOR
 from modules.db_tools import sanitize_db_output, db_host_args, resolve_db_tool
@@ -688,8 +689,10 @@ class MoodleBackupManager:
 
     def _git_run(self, args, **kwargs):
         """Run git without ever prompting in non-interactive mode."""
+        # Interactive git may ask for a password on the terminal: keep it in the foreground.
         return subprocess.run(['git', *args], env=git_environment(self.non_interactive),
-                              stdin=git_stdin(self.non_interactive), **kwargs)
+                              stdin=git_stdin(self.non_interactive), keep_terminal=not self.non_interactive,
+                              **kwargs)
 
     def prepare_clone(self, config_php, repository, branch, sync_submodules, restore_submodules_from_backup=False,
                       full_backup=False, config_php_mode=DEFAULT_CONFIG_PHP_MODE):

@@ -3,6 +3,7 @@ import pwd as passwd
 import sys
 import subprocess
 import logging
+from modules import child_processes  # noqa: F401 (keep_terminal for subprocess)
 from modules.config_manager import SEPARATOR, ConfigManager
 
 
@@ -90,7 +91,7 @@ class GitManager:
         env = git_environment(non_interactive)
         try:
             result = subprocess.run(['git', '-C', pwd, *args], capture_output=True, text=True, check=True,
-                                    stdin=git_stdin(non_interactive), cwd=pwd,
+                                    stdin=git_stdin(non_interactive), cwd=pwd, keep_terminal=not non_interactive,
                                     **({"env": env} | _as_user(owner, env)))
         except subprocess.CalledProcessError as e:
             logging.error(f"git {' '.join(args)} failed: {e.stderr.strip()}")

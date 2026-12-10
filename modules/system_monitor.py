@@ -124,7 +124,13 @@ class SystemMonitor:
                             speed = size_mb / elapsed_time if elapsed_time > 0 else 0  # MB per second
                             remaining_time_sec = (estimated_total_size - size_mb) / speed if speed > 0 else float('inf')
                             percent = (size_mb / estimated_total_size) * 100
-                            logging.info(f"Database dump progress: {percent:.2f}% | {size_text} | Elapsed: {elapsed_time:.1f}s | Estimated remaining: {remaining_time_sec:.1f}s")
+                            if percent >= 100:
+                                # The estimate comes from the table sizes; a dump can be larger.
+                                estimate_text = f"{estimated_total_size / 1024:.2f} GB"
+                                logging.info(f"Database dump progress: {size_text} | Elapsed: {elapsed_time:.1f}s | "
+                                             f"larger than the estimated {estimate_text}, should finish soon")
+                            else:
+                                logging.info(f"Database dump progress: {percent:.2f}% | {size_text} | Elapsed: {elapsed_time:.1f}s | Estimated remaining: {remaining_time_sec:.1f}s")
                         else:
                             logging.info(f"Database dump progress: {size_text} | Elapsed: {elapsed_time:.1f}s")
                         last_log_time = now

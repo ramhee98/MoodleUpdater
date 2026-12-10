@@ -61,6 +61,27 @@ def test_progress_without_size_estimate_does_not_crash(tmp_path, monkeypatch, ca
     assert "Database dump progress:" in caplog.text
 
 
+def test_progress_past_the_estimate_shows_no_percentage(tmp_path, monkeypatch, caplog):
+    monitor = SystemMonitor()
+    # 0.001 MB of database: an estimate of about 0.6 KB, which the dump passes.
+    monkeypatch.setattr(monitor, "get_database_size_mb", lambda *a: 0.001)
+    dump = tmp_path / "dump.sql"
+    dump.write_text("x" * 10)
+    thread = threading.Thread(target=monitor.monitor_dump_progress,
+                              args=(str(dump), "db", "u", "p"),
+                              kwargs={"check_interval": 0.01, "log_interval": 0})
+    with caplog.at_level("INFO"):
+        thread.start()
+        time.sleep(0.05)
+        dump.write_text("x" * 2000)
+        time.sleep(0.05)
+        monitor.stop_event.set()
+        thread.join(timeout=2)
+    assert "larger than the estimated 0.00 GB, should finish soon" in caplog.text
+    assert "Estimated remaining: -" not in caplog.text
+    assert not any("%" in line and "larger than" in line for line in caplog.text.splitlines())
+
+
 class RecordingEvent(threading.Event):
     """Stops after the first wait() and records the requested timeout."""
 

@@ -27,7 +27,9 @@ def build_parser():
     parser.add_argument("--force-continue", action="store_true",
                         help="Auto-continue even if system check reports errors (default: False)")
     parser.add_argument("--restart-webserver", action="store_true",
-                        help=f"Stop the webserver for the whole update (including the CLI upgrade) and start it again at the end ({INTERACTIVE_DEFAULT})")
+                        help="Stop the webserver for the whole update (including the CLI upgrade) and start it again at the end "
+                             "(default: asked interactively, yes for a git clone or CLI upgrade, no for backup-only "
+                             "runs; False when non-interactive)")
     parser.add_argument("--dump-skip-tables", metavar="NAMES",
                         help="Leave the rows of these tables out of the DB dump (names without the table prefix, "
                              "comma separated; their structure stays, so a rollback leaves them empty). Asked "

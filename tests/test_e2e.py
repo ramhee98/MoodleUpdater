@@ -376,3 +376,20 @@ def test_restore_plugins_fills_unsynced_submodule(tmp_path):
     assert result.returncode == 0, _out(result)
     assert os.path.isfile(os.path.join(site.live, "local", "subplugin", "version.php"))
     assert os.path.isfile(os.path.join(site.live, "local", "custom", "version.php"))
+
+
+@pytest.mark.parametrize("steps, answers, default, stopped", [
+    # backup only: self-update n, git clone n, upgrade n, correct directory y, STOP (Enter),
+    # verbose n, full backup n, restart database n, tables to skip (none), note (empty), confirm y
+    (["--directory-backup", "--db-dump"], "n\nn\nn\ny\n\nn\nn\nn\n\n\ny\n", "Default=n", False),
+    # update without --restart-webserver: SETUP_ANSWERS with Enter for the stop question
+    ([s for s in INTERACTIVE_STEPS if s != "--restart-webserver"], "n\ny\n\n" + SETUP_ANSWERS[4:], "Default=y", True),
+])
+def test_webserver_stop_default_depends_on_the_run(site, steps, answers, default, stopped):
+    result = site.run(*steps, input=answers)
+    assert result.returncode == 0, _out(result)
+    assert f"Stop the webserver during the run (started again at the end)? Yes(y)/No(n)/Cancel(c) {default}" \
+        in result.stdout
+    assert ([c[1] for c in site.calls("systemctl")] == ["stop", "start"]) is stopped
+    if not stopped:
+        assert site.calls("systemctl") == []

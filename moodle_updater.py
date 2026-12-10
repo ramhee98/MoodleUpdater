@@ -1060,7 +1060,11 @@ def main():
         os.makedirs(folder_backup_path, exist_ok=True)
         _instance_lock = acquire_instance_lock(full_path)
 
-    restart_webserver_flag = resolve_option(args.restart_webserver, "Restart webserver automatically?", "y", non_interactive)
+    # Only new code and the upgrade need the site down; a backup or dump alone is
+    # consistent while the site runs, so then the default keeps it online.
+    restart_webserver_flag = resolve_option(
+        args.restart_webserver, "Stop the webserver during the run (started again at the end)?",
+        "y" if git_clone or moodle_cli_upgrade else "n", non_interactive)
 
     restart_database_flag = False
     moodle_maintenance_mode_flag = False

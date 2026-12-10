@@ -10,6 +10,13 @@ import sys
 import time
 from functools import partial
 
+try:
+    # Line editing for input(): arrow keys, Home/End and history in typed answers
+    # (a note, a path, a branch). Without it the arrow keys type escape codes.
+    import readline  # noqa: F401
+except ImportError:  # Python built without it: plain input() still works
+    pass
+
 # Modules
 from modules.application_setup import ApplicationSetup
 from modules.cli import parse_args, resolve_option, run_command

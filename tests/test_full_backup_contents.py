@@ -191,3 +191,40 @@ def test_interactive_question_follows_the_full_backup(tmp_path):
     assert "Leave out the uploaded files (moodledata/filedir)?" in result.stdout
     (record,) = load_run_records(site.backups, "moodle")
     assert record["without_files"] is True
+
+
+# --- filedir in full_backup_exclude_data sets the default ----------------------------
+
+WITH_FILEDIR = "cache, localcache, sessions, temp, trashdir, lock, antivirus_quarantine, filedir/"
+
+
+@pytest.mark.parametrize("setting, answer, without", [
+    (WITH_FILEDIR, "", True),       # Enter takes the default from the setting: yes
+    (WITH_FILEDIR, "n", False),     # the answer wins over the setting
+    (None, "", False),              # default no without filedir in the setting
+])
+def test_filedir_in_the_setting_is_the_default_answer(tmp_path, setting, answer, without):
+    site = Site(tmp_path)
+    _with_dataroot(site, tmp_path)
+    if setting is not None:
+        site.write_config(full_backup_exclude_data=setting)
+    # self-update n, DB dump n, git clone n, upgrade n, directory y, restart webserver n,
+    # verbose n, FULL y, WITHOUT FILES <answer>, note (empty), confirm y
+    result = site.run("--directory-backup", input=f"n\nn\nn\nn\ny\nn\nn\ny\n{answer}\n\ny\n")
+    assert result.returncode == 0, _out(result)
+    default = "Default=y" if setting else "Default=n"
+    assert f"A restore from this backup then has no files. Yes(y)/No(n)/Cancel(c) {default}" in result.stdout
+    (record,) = load_run_records(site.backups, "moodle")
+    assert record["without_files"] is (True if without else None)
+    has_files = "moodledata/filedir/ab/cd/file" in _contents(record["backup_folder"])
+    assert has_files is not without
+
+
+def test_filedir_in_the_setting_leaves_files_out_non_interactive(tmp_path):
+    site = Site(tmp_path)
+    _with_dataroot(site, tmp_path)
+    site.write_config(full_backup_exclude_data=WITH_FILEDIR)
+    assert site.run(*FULL).returncode == 0
+    (record,) = load_run_records(site.backups, "moodle")
+    assert record["without_files"] is True
+    assert not any(f.startswith("moodledata/filedir") for f in _contents(record["backup_folder"]))

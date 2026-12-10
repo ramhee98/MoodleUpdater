@@ -25,7 +25,7 @@ from modules.cli import parse_args, resolve_option, run_command
 from modules.db_tools import check_db_connection, resolve_db_tool
 from modules.disk_space import check_disk_space
 from modules.moodle_backup import (
-    DEFAULT_CONFIG_PHP_MODE, DEFAULT_DATA_EXCLUDES, MoodleBackupManager, is_within, parse_backup_excludes, tree_size,
+    DEFAULT_CONFIG_PHP_MODE, DEFAULT_DATA_EXCLUDES, FILEDIR, MoodleBackupManager, is_within, parse_backup_excludes, tree_size,
 )
 from modules.config_manager import SEPARATOR, ConfigManager
 from modules.moodle_version import MoodleVersionChecker
@@ -1080,12 +1080,17 @@ def main():
         excludes = read_full_backup_excludes(config)
         if excludes is None:
             sys.exit(1)
+        path_excludes, data_excludes = excludes
+        # filedir in full_backup_exclude_data only makes "leave it out" the default answer.
+        files_excluded_by_default = FILEDIR in data_excludes
+        data_excludes = [pattern for pattern in data_excludes if pattern != FILEDIR]
         without_files = resolve_option(
             args.full_backup_without_files,
             "Leave out the uploaded files (moodledata/filedir)? A restore from this backup then has no files.",
-            "n", non_interactive)
+            "y" if files_excluded_by_default else "n", non_interactive,
+            non_interactive_default=files_excluded_by_default)
         dataroot = find_dataroot(configphppath, path)
-        backup_manager.configure_full_backup(dataroot, *excludes, without_files=without_files)
+        backup_manager.configure_full_backup(dataroot, path_excludes, data_excludes, without_files=without_files)
         if without_files:
             logging.warning("The full backup leaves out the uploaded files (moodledata/filedir): a restore from it "
                             "has no files.")

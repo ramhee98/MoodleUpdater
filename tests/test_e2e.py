@@ -13,6 +13,10 @@ ALL_STEPS = ["--non-interactive", "--directory-backup", "--db-dump", "--git-clon
              "--moodle-cli-upgrade", "--enable-maintenance-mode", "--restart-webserver"]
 
 
+# Only the read-only check of the current site, made before anything changes.
+BASELINE_ONLY = [["php", "checks.php"]]
+
+
 @pytest.fixture
 def site(tmp_path):
     return Site(tmp_path)
@@ -44,8 +48,9 @@ def test_happy_path(site):
     (context,) = [c for c in site.calls() if c[0] == "upgrade-context"]
     assert context[1:] == ["stopped", "on"]
     php = [c[1:] for c in site.calls("php")]
-    assert php == [["checks.php"], ["maintenance.php", "--enable"], ["upgrade.php", "--non-interactive"],
-                   ["maintenance.php", "--disable"], ["checks.php"]]
+    # The current site is checked first, before anything changes (baseline).
+    assert php == [["checks.php"], ["checks.php"], ["maintenance.php", "--enable"],
+                   ["upgrade.php", "--non-interactive"], ["maintenance.php", "--disable"], ["checks.php"]]
 
 
 def _assert_untouched(site):
@@ -87,7 +92,7 @@ def test_failed_submodule_keeps_old_code_live(tmp_path):
     assert result.returncode == 1, _out(result)
     _assert_untouched(site)
     assert "submodules failed: local/sub" in _out(result)
-    assert not site.calls("php")
+    assert site.calls("php") == BASELINE_ONLY
 
 
 # --- H05: ownership is set before the swap ----------------------------------------
@@ -96,7 +101,7 @@ def test_failed_chown_keeps_old_code_live(site):
     result = site.run("--non-interactive", "--git-clone", "--moodle-cli-upgrade", FAKE_CHOWN_FAIL=1)
     assert result.returncode == 1, _out(result)
     _assert_untouched(site)
-    assert not site.calls("php")
+    assert site.calls("php") == BASELINE_ONLY
 
 
 # --- H06: service failures ----------------------------------------------------------
@@ -106,7 +111,7 @@ def test_failed_webserver_stop_changes_nothing(site):
     assert result.returncode == 1, _out(result)
     _assert_untouched(site)
     assert not os.path.exists(site.backups) or os.listdir(site.backups) == []
-    assert not site.calls("mariadb-dump") and not site.calls("php")
+    assert not site.calls("mariadb-dump") and site.calls("php") == BASELINE_ONLY
     # The start is still attempted, so a half-stopped server comes back.
     assert [c[1] for c in site.calls("systemctl")] == ["stop", "start"]
 

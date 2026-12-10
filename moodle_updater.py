@@ -1303,6 +1303,12 @@ def main():
 
     service_manager = ServiceManager(dry_run)  # Create an instance
 
+    # Check the current site while it still runs the old code: what fails here is a
+    # known problem and does not count in the checks around the upgrade. Without a
+    # clone, the check before the upgrade already sees this code.
+    if moodle_cli_upgrade and git_clone:
+        backup_manager.baseline_check()
+
     # Everything from stopping the webserver to starting it again runs inside
     # try/finally, so the site comes back even after an unexpected error, sys.exit
     # or Ctrl-C (also during the stop itself). The webserver stays down until the

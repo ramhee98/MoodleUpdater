@@ -188,6 +188,7 @@ class MoodleBackupManager:
         # ignore_checks from config.ini, and the checks that already failed before the upgrade
         self.ignore_checks = set()
         self.checks_failing_before = set()
+        self.checks_failing_baseline = set()
         # Track plugin restore results
         self.runtime_restore_plugins = None
         self.restored_plugins = []
@@ -1342,28 +1343,22 @@ class MoodleBackupManager:
     # checks.php exit codes (NRPE convention, see admin/cli/checks.php)
     CHECK_STATUS = {0: "OK", 1: "WARNING", 2: "CRITICAL", 3: "UNKNOWN"}
 
-    def _check_has_errors(self, phase, before_upgrade=False):
-        """Run checks.php and return True if it reported an error that counts or could
-        not run. Exit code 1 (warnings) is not an error. With 2 (error/critical) or 3
-        (unknown), the failing checks are read from the table: ignore_checks never
-        count; before the upgrade core_upgradecheck does not count (the new code is
-        in place, so an upgrade is always pending); after it, checks that already
-        failed before the upgrade do not count. Any other exit code (PHP failure), or
-        an error without a readable check id, counts."""
+    def _run_checks(self, phase, problem_level=logging.CRITICAL):
+        """Run checks.php and log its output. Returns (exit code, failing check ids
+        read from its table), or None (logged at problem_level) if it could not run."""
         script = os.path.join(self.path, self.moodle, "admin/cli/checks.php")
         if not os.path.isfile(script):
-            logging.critical(f"Moodle system check ({phase}) cannot run: {script} not found.")
-            return True
+            logging.log(problem_level, f"Moodle system check ({phase}) cannot run: {script} not found.")
+            return None
         try:
             result = subprocess.run(self._php_command("admin/cli/checks.php"), stdin=subprocess.DEVNULL,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         except Exception as e:
-            logging.critical(f"Unexpected error while running Moodle system check ({phase}): {str(e)}")
-            return True
+            logging.log(problem_level, f"Unexpected error while running Moodle system check ({phase}): {str(e)}")
+            return None
 
         output = result.stdout.strip()
         formatted_message = "checks.php returned:" + ("\n" if "\n" in output else " ") + output
-        status = self.CHECK_STATUS.get(result.returncode)
         if result.returncode == 0:
             logging.info(formatted_message)
         elif result.returncode == 1:
@@ -1372,32 +1367,78 @@ class MoodleBackupManager:
             logging.error(formatted_message)
         if result.stderr.strip():
             logging.warning(f"checks.php stderr: {result.stderr.strip()}")
-        if result.returncode in (0, 1):
+        return result.returncode, (failed_check_ids(output) if result.returncode in (2, 3) else set())
+
+    def baseline_check(self):
+        """Run checks.php against the current site before the update changes anything.
+        The checks failing here are known problems: they do not count in the checks
+        before and after the upgrade. This check never stops the update."""
+        phase = "current site, before the update"
+        if self.dry_run:
+            logging.info(f"[Dry Run] Would run the system check of the current site using: "
+                         f"{' '.join(self._php_command('admin/cli/checks.php'))}")
+            return
+        logging.info(f"Running Moodle system check ({phase})...")
+        logging.info(SEPARATOR)
+        outcome = self._run_checks(phase, problem_level=logging.WARNING)
+        logging.info(SEPARATOR)
+        if outcome is None:
+            logging.warning("Without this check, every error in the checks around the upgrade counts.")
+            return
+        code, failed = outcome
+        if code in (0, 1):
+            logging.info(f"Moodle system check ({phase}): no errors.")
+        elif failed:
+            self.checks_failing_baseline = set(failed)
+            logging.warning(f"Moodle system check ({phase}): already failing, so not counted around the upgrade: "
+                            f"{', '.join(sorted(failed))}.")
+        else:
+            logging.warning(f"Moodle system check ({phase}) failed with exit code {code} without a readable list "
+                            "of checks; every error in the checks around the upgrade counts.")
+
+    def _check_has_errors(self, phase, before_upgrade=False):
+        """Run checks.php and return True if it reported an error that counts or could
+        not run. Exit code 1 (warnings) is not an error. With 2 (error/critical) or 3
+        (unknown), the failing checks are read from the table and do not count if:
+        listed in ignore_checks; already failing in the check of the current site
+        (baseline_check); before the upgrade, core_upgradecheck (the new code is in
+        place, so an upgrade is always pending); after it, already failing before
+        it. core_upgradecheck always counts after the upgrade. Any other exit code
+        (PHP failure), or an error without a readable check id, counts."""
+        outcome = self._run_checks(phase)
+        if outcome is None:
+            return True
+        code, failed = outcome
+        if code in (0, 1):
             return False
-        failed = failed_check_ids(output) if result.returncode in (2, 3) else set()
         if before_upgrade:
             self.checks_failing_before = set(failed)
-        if failed:
-            expected = {UPGRADE_PENDING_CHECK} if before_upgrade else self.checks_failing_before - {UPGRADE_PENDING_CHECK}
-            not_counted = []
-            for check in sorted(failed):
-                if check in self.ignore_checks:
-                    not_counted.append(f"{check} (ignore_checks)")
-                elif check in expected:
-                    not_counted.append(f"{check} (an upgrade is pending)" if before_upgrade
-                                       else f"{check} (already failing before the upgrade)")
-            counted = sorted(check for check in failed
-                             if check not in self.ignore_checks and check not in expected)
-            if not_counted:
-                logging.warning(f"Moodle system check ({phase}): not counted as errors: {', '.join(not_counted)}.")
-            if not counted:
-                logging.info(f"Moodle system check ({phase}): no other errors.")
-                return False
-            logging.critical(f"Moodle system check ({phase}) failed: {', '.join(counted)}"
-                             + ("" if before_upgrade else " (not failing before the upgrade)") + ".")
+        if not failed:
+            logging.critical(f"Moodle system check ({phase}) failed with exit code {code}"
+                             f" ({self.CHECK_STATUS.get(code) or 'checks.php did not run correctly'})")
             return True
-        logging.critical(f"Moodle system check ({phase}) failed with exit code {result.returncode}"
-                         f" ({status or 'checks.php did not run correctly'})")
+        not_counted, counted = [], []
+        for check in sorted(failed):
+            if check in self.ignore_checks:
+                not_counted.append(f"{check} (ignore_checks)")
+            elif check == UPGRADE_PENDING_CHECK:
+                if before_upgrade:
+                    not_counted.append(f"{check} (an upgrade is pending)")
+                else:
+                    counted.append(check)
+            elif check in self.checks_failing_baseline:
+                not_counted.append(f"{check} (already failing before the update)")
+            elif not before_upgrade and check in self.checks_failing_before:
+                not_counted.append(f"{check} (already failing before the upgrade)")
+            else:
+                counted.append(check)
+        if not_counted:
+            logging.warning(f"Moodle system check ({phase}): not counted as errors: {', '.join(not_counted)}.")
+        if not counted:
+            logging.info(f"Moodle system check ({phase}): no other errors.")
+            return False
+        logging.critical(f"Moodle system check ({phase}) failed: {', '.join(counted)}"
+                         + ("" if before_upgrade else " (not failing before the upgrade)") + ".")
         return True
 
     def run_moodle_check(self, before_upgrade=True, force_continue=False):

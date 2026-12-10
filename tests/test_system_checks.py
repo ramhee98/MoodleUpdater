@@ -120,3 +120,79 @@ def test_error_without_check_id_still_fails(tmp_path):
     site = Site(tmp_path)
     result = site.run(*UPGRADE, FAKE_CHECKS_RC="0,2")  # no table, as before
     assert result.returncode == 1, _out(result)
+
+
+# --- the check of the current site, before the update changes anything -------------
+
+UPDATE = ["--non-interactive", "--git-clone", "--moodle-cli-upgrade"]
+OLD = "core_router,local_ai_manager_tenantcolumn_identifiers_valid,tool_task_maxfaildelay"
+
+
+def test_old_problems_need_no_force_continue(tmp_path):
+    site = Site(tmp_path)
+    result = site.run(*UPDATE, FAKE_CHECKS_RC="2,2,2",
+                      FAKE_CHECKS_FAILING=f"{OLD};core_upgradecheck,{OLD};{OLD}")
+    out = _out(result)
+    assert result.returncode == 0, out
+    assert _upgraded(site)
+    assert ("Moodle system check (current site, before the update): already failing, so not counted around "
+            "the upgrade: core_router, local_ai_manager_tenantcolumn_identifiers_valid, tool_task_maxfaildelay.") in out
+    assert "core_router (already failing before the update)" in out
+
+
+def test_current_site_is_checked_before_the_webserver_stops(tmp_path):
+    site = Site(tmp_path)
+    assert site.run(*UPDATE, "--restart-webserver").returncode == 0
+    calls = [c[:2] for c in site.calls() if c[0] in ("php", "systemctl")]
+    assert calls[:2] == [["php", "checks.php"], ["systemctl", "stop"]]
+
+
+def test_new_problem_after_the_clone_still_blocks(tmp_path):
+    site = Site(tmp_path)
+    result = site.run(*UPDATE, FAKE_CHECKS_RC="2,2", FAKE_CHECKS_FAILING=f"{OLD};core_upgradecheck,{OLD},core_cron")
+    out = _out(result)
+    assert result.returncode == 1, out
+    assert not _upgraded(site)
+    assert "Moodle system check (before upgrade) failed: core_cron." in out
+
+
+def test_pending_upgrade_on_the_current_site_still_counts_after(tmp_path):
+    # A run that left new code without its upgrade: core_upgradecheck in the baseline
+    # must not hide an upgrade that still does not finish.
+    site = Site(tmp_path)
+    result = site.run(*UPDATE, FAKE_CHECKS_RC="2,2,2",
+                      FAKE_CHECKS_FAILING="core_upgradecheck;core_upgradecheck;core_upgradecheck")
+    assert result.returncode == 1, _out(result)
+    assert "failed: core_upgradecheck (not failing before the upgrade)" in _out(result)
+
+
+def test_unreadable_current_site_check_counts_everything(tmp_path):
+    site = Site(tmp_path)
+    result = site.run(*UPDATE, FAKE_CHECKS_RC="255,2", FAKE_CHECKS_FAILING=";core_upgradecheck,core_router")
+    out = _out(result)
+    assert result.returncode == 1, out
+    assert "every error in the checks around the upgrade counts" in out
+    assert "Moodle system check (before upgrade) failed: core_router." in out
+
+
+def test_clean_current_site(tmp_path):
+    site = Site(tmp_path)
+    result = site.run(*UPDATE)
+    assert result.returncode == 0, _out(result)
+    assert "Moodle system check (current site, before the update): no errors." in _out(result)
+
+
+def test_no_current_site_check_without_a_clone(tmp_path):
+    site = Site(tmp_path)
+    result = site.run(*UPGRADE)
+    assert result.returncode == 0, _out(result)
+    assert "current site, before the update" not in _out(result)
+    assert [c[1] for c in site.calls("php")].count("checks.php") == 2
+
+
+def test_dry_run_does_not_check_the_current_site(tmp_path):
+    site = Site(tmp_path)
+    result = site.run(*UPDATE, "--dry-run")
+    assert result.returncode == 0, _out(result)
+    assert "[Dry Run] Would run the system check of the current site" in _out(result)
+    assert site.calls("php") == []

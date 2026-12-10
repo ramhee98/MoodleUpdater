@@ -133,9 +133,9 @@ def test_failed_database_restart_changes_nothing(site):
 
 INTERACTIVE_STEPS = [s for s in ALL_STEPS if s != "--non-interactive"]
 # Answers, in order: self-update n, correct directory y, verbose n, full backup n,
-# restart database n, checkout y, copy config.php y, sync submodules y,
+# restart database n, tables to skip (none), checkout y, copy config.php y, sync submodules y,
 # restore plugins n, force continue n, note (empty), confirm installation y.
-SETUP_ANSWERS = "n\ny\nn\nn\nn\ny\ny\ny\nn\nn\n\ny\n"
+SETUP_ANSWERS = "n\ny\nn\nn\nn\n\ny\ny\ny\nn\nn\n\ny\n"
 
 
 @pytest.mark.parametrize("answer, started", [("n\n", False), ("y\n", True), ("", True)])

@@ -23,6 +23,8 @@ import subprocess
 from modules.db_tools import db_host_args, resolve_db_tool, sanitize_db_output
 
 MAIN_MARKER = "-- MoodleUpdater late tables: "
+# Tables whose rows were left out on purpose (--dump-skip-tables): empty after a restore.
+SKIP_MARKER = "-- MoodleUpdater skipped table data: "
 IDS_MARKER = "-- MoodleUpdater next ids: "
 LATE_SUFFIX = ".late.sql"
 _NAME_RE = re.compile(r"^[a-z0-9_]+$")
@@ -63,14 +65,32 @@ def main_header(tables, late_file):
     return f"{MAIN_MARKER}{', '.join(tables)} (their rows are in {os.path.basename(late_file)})\n"
 
 
-def dump_late_tables(main_path):
-    """The late tables a main dump was made without, from its first line, or []."""
+def skip_header(tables):
+    return f"{SKIP_MARKER}{', '.join(tables)} (their rows are not in this dump)\n"
+
+
+def _marker_tables(main_path, marker):
+    """Table names from the marker line among the MoodleUpdater lines at the top of
+    a dump, or []."""
     with open(main_path, "rb") as f:
-        first = f.readline(4096).decode("utf-8", "replace")
-    if not first.startswith(MAIN_MARKER):
-        return []
-    names = first[len(MAIN_MARKER):].split(" (", 1)[0]
-    return [name.strip() for name in names.split(",") if name.strip()]
+        for _ in range(8):
+            line = f.readline(4096).decode("utf-8", "replace")
+            if not line.startswith("-- MoodleUpdater "):
+                return []
+            if line.startswith(marker):
+                names = line[len(marker):].split(" (", 1)[0]
+                return [name.strip() for name in names.split(",") if name.strip()]
+    return []
+
+
+def dump_late_tables(main_path):
+    """The late tables a main dump was made without, from its header, or []."""
+    return _marker_tables(main_path, MAIN_MARKER)
+
+
+def dump_skipped_tables(main_path):
+    """The tables whose rows a dump left out (--dump-skip-tables), or []."""
+    return _marker_tables(main_path, SKIP_MARKER)
 
 
 def ids_line(ids):
@@ -142,6 +162,23 @@ def existing_tables(tables, dbname, dbuser, dbpass, dbhost=None):
         raise RuntimeError(sanitize_db_output(result.stderr, dbpass) or "query failed")
     found = set(result.stdout.split())
     return [t for t in tables if t in found]
+
+
+def largest_tables(dbname, dbuser, dbpass, dbhost=None, limit=8):
+    """[(table, bytes, approximate rows)] of the largest tables, largest first.
+    Raises RuntimeError on error."""
+    result = _client(dbname, dbuser, dbpass, dbhost,
+                     "SELECT table_name, data_length + index_length, table_rows FROM information_schema.tables "
+                     f"WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE' "
+                     f"ORDER BY data_length + index_length DESC LIMIT {int(limit)};")
+    if result.returncode != 0:
+        raise RuntimeError(sanitize_db_output(result.stderr, dbpass) or "query failed")
+    tables = []
+    for line in result.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) == 3 and parts[1].isdigit():
+            tables.append((parts[0], int(parts[1]), int(parts[2]) if parts[2].isdigit() else 0))
+    return tables
 
 
 def next_ids(tables, dbname, dbuser, dbpass, dbhost=None):

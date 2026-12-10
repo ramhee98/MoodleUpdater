@@ -13,7 +13,7 @@ from modules.config_manager import SEPARATOR
 from modules.db_tools import sanitize_db_output, db_host_args, resolve_db_tool
 from modules.git_manager import git_environment, git_stdin
 from modules.late_tables import (
-    existing_tables, ids_line, late_path, main_header, next_ids, supports_ignore_table_data,
+    existing_tables, ids_line, late_path, main_header, next_ids, skip_header, supports_ignore_table_data,
 )
 from modules.moodle_version import MoodleVersionChecker
 from modules.run_records import load_run_records, pinned_paths, record_points_to_something
@@ -390,13 +390,16 @@ class MoodleBackupManager:
                 excludes += ['--exclude', prefix + pattern]
         return excludes
 
-    def db_dump(self, dbname, dbuser, dbpass, verbose, db_dump_path, dbhost=None, label=None, late_tables=()):
+    def db_dump(self, dbname, dbuser, dbpass, verbose, db_dump_path, dbhost=None, label=None, late_tables=(),
+                skip_tables=()):
         """Perform database dump using mysqldump with progress monitoring. Returns True on success.
         label is appended to the file name (an update's keep_backups never prunes
         labelled dumps; a rollback's prunes its before_rollback ones).
         late_tables (full names, dump_late_tables) are dumped at the same time to a
         separate <dump>.late.sql that --rollback loads after the site is back up; the
-        main dump keeps only their structure (see modules/late_tables.py)."""
+        main dump keeps only their structure (see modules/late_tables.py).
+        skip_tables (full names, --dump-skip-tables): their rows are left out
+        altogether; their structure stays, so after a restore they exist, empty."""
         start = time.time()
 
         timestamp = time.strftime('%Y-%m-%d-%H-%M-%S') + (f"_{label}" if label else "")
@@ -419,7 +422,15 @@ class MoodleBackupManager:
         if verbose:
             dump_args.append('--verbose')
 
-        late = list(late_tables)
+        skip = list(skip_tables)
+        if skip and not self.dry_run and not supports_ignore_table_data(tool):
+            logging.error(f"{tool} has no --ignore-table-data (MySQL's mysqldump): it cannot leave out the rows "
+                          f"of {', '.join(skip)}.")
+            return False
+        if skip:
+            dump_args[-2:-2] = [f'--ignore-table-data={dbname}.{table}' for table in skip]
+        # A skipped table's rows go nowhere, not into the late dump either.
+        late = [table for table in late_tables if table not in skip]
         if late and not self.dry_run:
             late = self._late_tables_to_split(tool, late, dbname, dbuser, dbpass, dbhost)
         late_args = None
@@ -431,6 +442,9 @@ class MoodleBackupManager:
                          dbname, *late]
 
         logging.info(f"Starting database dump for {dbname} to {dump_file}")
+        if skip:
+            logging.warning(f"The rows of {', '.join(skip)} are left out of this dump (--dump-skip-tables): "
+                            "a rollback to it leaves them empty.")
         if late:
             logging.info(f"At the same time, the rows of {', '.join(late)} go to {late_path(dump_file)}; "
                          "a rollback loads them after the site is back up (dump_late_tables).")
@@ -464,7 +478,9 @@ class MoodleBackupManager:
             try:
                 if late:
                     outputs[0].write(main_header(late, late_path(dump_file)))
-                    outputs[0].flush()
+                if skip:
+                    outputs[0].write(skip_header(skip))
+                outputs[0].flush()
                 commands = [dump_args] + ([late_args] if late else [])
                 results = self._run_dumps(list(zip(commands, outputs, strict=True)), dump_env)
             finally:

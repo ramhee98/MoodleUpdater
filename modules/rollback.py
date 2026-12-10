@@ -156,7 +156,9 @@ def describe_record(record, now=None):
     if record.get("backup_folder"):
         contents.append(f"{record.get('backup_type') or 'directory'} backup")
     if record.get("dump_file"):
-        contents.append("dump")
+        skipped = record.get("skipped_tables")
+        contents.append(f"dump without the rows of {len(skipped)} table(s)" if isinstance(skipped, list) and skipped
+                        else "dump")
     versions = f"{record.get('release_before') or '?'} -> {record.get('release_after') or '?'}"
     if is_before_rollback(record):
         target = record.get("rolled_back_to")

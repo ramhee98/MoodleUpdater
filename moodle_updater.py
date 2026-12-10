@@ -22,7 +22,7 @@ except ImportError:  # Python built without it: plain input() still works
 # Modules
 from modules.application_setup import ApplicationSetup
 from modules.cli import parse_args, resolve_option, run_command
-from modules.db_tools import check_db_connection
+from modules.db_tools import check_db_connection, resolve_db_tool
 from modules.disk_space import check_disk_space
 from modules.moodle_backup import DEFAULT_CONFIG_PHP_MODE, MoodleBackupManager, is_within, tree_size
 from modules.config_manager import SEPARATOR, ConfigManager
@@ -31,7 +31,8 @@ from modules.requirements import (branch_version, check_requirements, get_db_ser
                                   parse_environment)
 from modules.db_tuning import ImportTuning, parse_memory_mode
 from modules.late_tables import (
-    dump_late_tables, late_path, parse_late_tables, read_late_ids, validate_late_dump,
+    dump_late_tables, dump_skipped_tables, existing_tables, largest_tables, late_path, parse_late_tables,
+    read_late_ids, supports_ignore_table_data, validate_late_dump,
 )
 from modules.parallel_import import MAX_JOBS
 from modules.parallel_import import parse_jobs as parse_import_jobs
@@ -297,6 +298,70 @@ def read_table_prefix(config, configphppath):
     if ConfigManager.get_bool(config, 'database', 'read_db_from_config', fallback=True):
         return ConfigManager.read_moodle_config(configphppath).get('prefix')
     return config.get('database', 'db_prefix', fallback='mdl_').strip()
+
+
+def _check_skip_tables(tables, db, dry_run):
+    """None if the dump can leave out the rows of tables, else the reason."""
+    if dry_run:
+        return None  # no database connection in a dry run
+    tool = resolve_db_tool('mariadb-dump', 'mysqldump')
+    if not supports_ignore_table_data(tool):
+        return f"{tool} has no --ignore-table-data (MySQL's mysqldump), so it cannot leave out rows"
+    try:
+        found = existing_tables(tables, *db)
+    except RuntimeError as e:
+        return f"could not check the tables: {e}"
+    missing = [table for table in tables if table not in found]
+    return f"{', '.join(missing)} not found in {db[0]}" if missing else None
+
+
+def choose_skip_tables(args, non_interactive, dry_run, config, configphppath, db):
+    """Full names of the tables whose rows the dump leaves out: --dump-skip-tables,
+    else asked (interactive only, with the largest tables listed). None (logged) if
+    --dump-skip-tables is invalid."""
+    prefix = read_table_prefix(config, configphppath)
+    prefix = 'mdl_' if prefix is None else prefix
+    if args.dump_skip_tables is not None:
+        try:
+            tables = parse_late_tables(args.dump_skip_tables, prefix)
+        except ValueError as e:
+            logging.error(f"--dump-skip-tables: {e}. Nothing was changed.")
+            return None
+        problem = _check_skip_tables(tables, db, dry_run) if tables else None
+        if problem:
+            logging.error(f"--dump-skip-tables: {problem}. Nothing was changed.")
+            return None
+        return tables
+    if non_interactive:
+        return []
+    if not dry_run:
+        try:
+            largest = largest_tables(*db)
+        except RuntimeError as e:
+            largest = []
+            logging.warning(f"Could not list the largest tables: {e}")
+        if largest:
+            print(f"Largest tables in {db[0]}:")
+            width = max(len(name) for name, _, _ in largest) - len(prefix)
+            for name, size, rows in largest:
+                short = name[len(prefix):] if name.startswith(prefix) else name
+                print(f"  {short:<{width}}  {size / 1024 ** 3:6.1f} GB  {rows:>13,} rows")
+    while True:
+        try:
+            answer = input("Leave the rows of any tables out of the dump? A rollback leaves them empty. "
+                           "Names without prefix, comma separated (Enter for none): ")
+        except EOFError:
+            answer = ""
+        try:
+            tables = parse_late_tables(answer, prefix)
+        except ValueError as e:
+            print(f"{e}. Try again.")
+            continue
+        problem = _check_skip_tables(tables, db, dry_run) if tables else None
+        if problem:
+            print(f"{problem}. Try again.")
+            continue
+        return tables
 
 
 def resolve_late_tables(config, configphppath):
@@ -719,6 +784,10 @@ def run_rollback(args, setup, pwd):
         elif late_tables_in_dump:
             logging.warning(f"  - leave {', '.join(late_tables_in_dump)} EMPTY: "
                             f"{late_problem or 'their rows are skipped (--rollback-skip-late)'}")
+        skipped = dump_skipped_tables(dump_file)
+        if skipped:
+            logging.warning(f"  - leave {', '.join(skipped)} EMPTY: their rows were left out when the dump was "
+                            "made (--dump-skip-tables)")
     if other_wwwroot or rename_from:
         source = f"another site ({other_wwwroot})" if other_wwwroot else f"database '{rename_from}'"
         logging.warning(f"  - this backup looks like it comes from {source}. Not part of any backup:")
@@ -973,7 +1042,7 @@ def main():
         full_backup = resolve_option(args.full_backup, "Backup entire folder (containing moodle, moodledata, and data)?", "n", non_interactive)
 
     # Database dump process
-    late_tables = []
+    late_tables, skip_tables = [], []
     if db_dump:
         dbname, dbuser, dbpass, dbhost = read_db_settings(config, configphppath, non_interactive)
         late_tables = resolve_late_tables(config, configphppath)
@@ -986,6 +1055,20 @@ def main():
             logging.info(f"[Dry Run] Would run: mysqlshow to check if DB: {dbname} is accessible with user: {dbuser} on host: {dbhost or 'localhost'}")
         else:
             dbpass = ensure_db_connection(dbname, dbuser, dbpass, non_interactive, dbhost)
+
+        skip_tables = choose_skip_tables(args, non_interactive, dry_run, config, configphppath,
+                                         (dbname, dbuser, dbpass, dbhost))
+        if skip_tables is None:
+            sys.exit(1)
+        if skip_tables:
+            logging.warning(f"The rows of {', '.join(skip_tables)} are left out of the dump: a rollback to it "
+                            "leaves them empty.")
+            both = [table for table in skip_tables if table in late_tables]
+            if both:
+                logging.info(f"{', '.join(both)}: rows skipped, so dump_late_tables does not apply to "
+                             f"{'it' if len(both) == 1 else 'them'} in this run.")
+    elif args.dump_skip_tables:
+        logging.warning("--dump-skip-tables has no effect without a DB dump; ignoring it.")
 
     # Git clone process
     if git_clone:
@@ -1183,7 +1266,8 @@ def main():
                     restore_submodules_from_backup, False, configphp_mode)))
             if db_dump:
                 lanes.append(("Database dump", partial(backup_manager.db_dump, dbname, dbuser, dbpass, verbose, db_dump_path,
-                                                       dbhost, late_tables=late_tables)))
+                                                       dbhost, late_tables=late_tables,
+                                                       skip_tables=skip_tables)))
 
             multithreading = len(lanes) > 1
             lanes_start = time.time()
@@ -1249,6 +1333,7 @@ def main():
             release_after=MoodleVersionChecker(full_path, None, None).get_local_version()[0],
             repo=repo if git_clone else None, branch=branch if git_clone else None,
             succeeded=not failed_steps, note=note, pinned=bool(args.pin),
+            skipped_tables=skip_tables if backup_manager.dump_file and skip_tables else None,
         )
         if note:
             logging.info(f'Note of this run: "{note}"')

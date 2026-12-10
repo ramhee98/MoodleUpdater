@@ -164,6 +164,11 @@ if sql.startswith("SET GLOBAL "):
     if name not in os.environ.get("FAKE_SET_GLOBAL_IGNORED", "").split(","):
         state("global_" + name, value)
     sys.exit(0)
+if "ORDER BY data_length + index_length DESC" in sql:
+    log("mariadb-largest")
+    print(os.environ.get("FAKE_LARGEST", "mdl_logstore_standard_log\\t70000000000\\t156000000\\n"
+                                         "mdl_task_log\\t2000000000\\t900000"))
+    sys.exit(0)
 if "information_schema.tables" in sql and "table_name IN" in sql:
     log("mariadb-existing")
     asked = [t.strip(" '") for t in sql.split("IN (", 1)[1].split(")", 1)[0].split(",")]

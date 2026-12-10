@@ -134,9 +134,9 @@ def test_non_interactive_never_asks_for_a_note(tmp_path):
 
 
 INTERACTIVE = [s for s in UPDATE if s != "--non-interactive"] + ["--enable-maintenance-mode"]
-# self-update n, directory y, verbose n, full backup n, restart database n, checkout y,
-# copy config.php y, sync submodules y, restore plugins n, force continue n, NOTE, confirm y.
-ANSWERS = "n\ny\nn\nn\nn\ny\ny\ny\nn\nn\n{note}\ny\n"
+# self-update n, directory y, verbose n, full backup n, restart database n, skip tables (none),
+# checkout y, copy config.php y, sync submodules y, restore plugins n, force continue n, NOTE, confirm y.
+ANSWERS = "n\ny\nn\nn\nn\n\ny\ny\ny\nn\nn\n{note}\ny\n"
 
 
 def test_interactive_note_is_asked_and_stored(tmp_path):

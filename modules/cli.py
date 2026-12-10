@@ -28,6 +28,10 @@ def build_parser():
                         help="Auto-continue even if system check reports errors (default: False)")
     parser.add_argument("--restart-webserver", action="store_true",
                         help=f"Stop the webserver for the whole update (including the CLI upgrade) and start it again at the end ({INTERACTIVE_DEFAULT})")
+    parser.add_argument("--dump-skip-tables", metavar="NAMES",
+                        help="Leave the rows of these tables out of the DB dump (names without the table prefix, "
+                             "comma separated; their structure stays, so a rollback leaves them empty). Asked "
+                             "interactively when not given; \"\" skips nothing")
     parser.add_argument("--restart-database", action="store_true",
                         help="Restart the MariaDB/MySQL service before the dump (default: False)")
     parser.add_argument("--verbose", action="store_true",
@@ -104,7 +108,8 @@ def build_parser():
 # Options that belong to an update run and make no sense together with --rollback.
 UPDATE_OPTIONS = ("directory_backup", "db_dump", "git_clone", "moodle_cli_upgrade", "enable_maintenance_mode",
                   "force_continue", "restart_webserver", "restart_database", "full_backup", "sync_submodules_off",
-                  "restore_submodules", "restore_plugins", "restore_plugins_manual", "skip_requirements_check")
+                  "restore_submodules", "restore_plugins", "restore_plugins_manual", "skip_requirements_check",
+                  "dump_skip_tables")
 RUN_COMMANDS = ("list_runs", "pin_run", "unpin_run", "note_run", "delete_run")
 ROLLBACK_OPTIONS = ("rollback_run", "rollback_backup", "rollback_dump", "rollback_code_only", "rollback_db_only",
                     "rollback_no_safety_dump", "rollback_skip_late", "rollback_rename_db",

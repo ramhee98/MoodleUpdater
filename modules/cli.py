@@ -69,6 +69,9 @@ def build_parser():
                       help="Unpin an earlier run (with --note, also set its note)")
     runs.add_argument("--note-run", metavar="TIMESTAMP",
                       help="Set the note of an earlier run to --note (--note \"\" removes it)")
+    runs.add_argument("--delete-run", metavar="TIMESTAMP",
+                      help="Delete an earlier run: its backup, dump and record (asks first; not for pinned runs; "
+                           "--dry-run shows what would go)")
     rollback = parser.add_argument_group(
         "rollback", "Restore the code and database of an earlier run. Only works if allow_rollback = True is set "
                     "in config.ini, and cannot be combined with the update options.")
@@ -102,7 +105,7 @@ def build_parser():
 UPDATE_OPTIONS = ("directory_backup", "db_dump", "git_clone", "moodle_cli_upgrade", "enable_maintenance_mode",
                   "force_continue", "restart_webserver", "restart_database", "full_backup", "sync_submodules_off",
                   "restore_submodules", "restore_plugins", "restore_plugins_manual", "skip_requirements_check")
-RUN_COMMANDS = ("list_runs", "pin_run", "unpin_run", "note_run")
+RUN_COMMANDS = ("list_runs", "pin_run", "unpin_run", "note_run", "delete_run")
 ROLLBACK_OPTIONS = ("rollback_run", "rollback_backup", "rollback_dump", "rollback_code_only", "rollback_db_only",
                     "rollback_no_safety_dump", "rollback_skip_late", "rollback_rename_db",
                     "rollback_backup_config")
@@ -126,12 +129,13 @@ def validate_args(args, parser):
     if commands:
         if len(commands) > 1:
             parser.error(f"{', '.join(commands)} exclude each other")
-        others = [_flag(name) for name in UPDATE_OPTIONS + ROLLBACK_OPTIONS + ("rollback", "pin", "dry_run")
-                  if getattr(args, name)]
+        # --dry-run only makes sense for the one command that changes files on disk.
+        excluded = ("rollback", "pin") + (() if args.delete_run else ("dry_run",))
+        others = [_flag(name) for name in UPDATE_OPTIONS + ROLLBACK_OPTIONS + excluded if getattr(args, name)]
         if others:
             parser.error(f"{commands[0]} cannot be combined with {', '.join(others)}")
-        if args.note is not None and args.list_runs:
-            parser.error("--list-runs does not take --note")
+        if args.note is not None and (args.list_runs or args.delete_run):
+            parser.error(f"{commands[0]} does not take --note")
         if args.note_run and args.note is None:
             parser.error("--note-run needs --note \"text\" (--note \"\" removes the note)")
         return args

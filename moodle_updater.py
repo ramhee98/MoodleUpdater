@@ -5,6 +5,8 @@ import getpass
 import hashlib
 import logging
 import os
+import re
+import shutil
 import stat
 import sys
 import time
@@ -408,8 +410,83 @@ def _sizes(record):
     return " + ".join(parts) or "no files"
 
 
+def run_files(record, moodle):
+    """(files to delete, problems) for a run: its backup folder, dump and late dump
+    as the record names them, each only if its name is one MoodleUpdater writes and
+    it is a real directory or file (never a symlink). Files already gone are left out."""
+    timestamp = r"\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2}"
+    backup_re = re.compile(rf"^(?:{re.escape(moodle)}_bak_(?:full|partial)_|\.{re.escape(moodle)}_rolledback_)"
+                           rf"{timestamp}$")
+    dump_re = re.compile(rf"^.+_{timestamp}(?:_before_rollback)?(?:-\d+)?(?:\.late)?\.sql$")
+    files, problems = [], []
+    dump = record.get("dump_file")
+    late = record.get("late_dump_file") or (late_path(dump) if dump else None)
+    for key, path, pattern, is_kind in (("backup", record.get("backup_folder"), backup_re, os.path.isdir),
+                                        ("dump", dump, dump_re, os.path.isfile),
+                                        ("late dump", late, dump_re, os.path.isfile)):
+        if not path or not os.path.lexists(path):
+            continue
+        if os.path.islink(path) or not is_kind(path):
+            problems.append(f"the {key} {path} is a symlink or not a {'folder' if key == 'backup' else 'file'}")
+        elif not pattern.match(os.path.basename(path)):
+            problems.append(f"the {key} {path} does not have a name MoodleUpdater writes")
+        else:
+            files.append((key, path))
+    return files, problems
+
+
+def delete_run(record, moodle, full_path, dry_run, non_interactive):
+    """--delete-run: remove a run's backup, dump and late dump, then its record.
+    Returns the exit code."""
+    timestamp = record["timestamp"]
+    if record.get("pinned"):
+        logging.error(f"Run {timestamp} is pinned. Unpin it first with --unpin-run {timestamp}.")
+        return 1
+    files, problems = run_files(record, moodle)
+    live = os.path.realpath(full_path)
+    for key, path in files:
+        if is_within(live, path):  # the live code itself, or a folder containing it
+            problems.append(f"the {key} {path} is the live Moodle code")
+    if problems:
+        logging.error(f"Not deleting run {timestamp}: {'; '.join(problems)}. Nothing was deleted.")
+        return 1
+    logging.info(f"Run {timestamp}: {describe_record(record)}")
+    for key, path in files:
+        size = tree_size(path) if os.path.isdir(path) else os.path.getsize(path)
+        logging.info(f"  {'would delete' if dry_run else 'delete'} {key} {path} ({size / 1024 ** 3:.1f} GB)")
+    logging.info(f"  {'would delete' if dry_run else 'delete'} record {record['record_path']}")
+    if dry_run:
+        logging.info("[Dry Run] Nothing was deleted.")
+        return 0
+    if not non_interactive and not ApplicationSetup.confirm(f"Delete run {timestamp}?", "n"):
+        logging.info("Nothing was deleted.")
+        return 1
+    failed = False
+    for _, path in files:
+        try:
+            if os.path.isdir(path):
+                shutil.rmtree(path)
+            else:
+                os.remove(path)
+            logging.info(f"Deleted {path}")
+        except OSError as e:
+            logging.error(f"Could not delete {path}: {e}")
+            failed = True
+    if failed:
+        # The record still names what is left, so it can be deleted again later.
+        logging.error(f"Run {timestamp} was only partly deleted; its record is kept. Try --delete-run again.")
+        return 1
+    try:
+        os.remove(record["record_path"])
+    except OSError as e:
+        logging.error(f"Could not delete the record {record['record_path']}: {e}")
+        return 1
+    logging.info(f"Run {timestamp} deleted.")
+    return 0
+
+
 def run_runs_command(args, setup, pwd):
-    """--list-runs, --pin-run, --unpin-run, --note-run. Returns the exit code."""
+    """--list-runs, --pin-run, --unpin-run, --note-run, --delete-run. Returns the exit code."""
     folder_backup_path, _ = resolve_output_paths(setup.config, pwd)
     records = _instance_records(folder_backup_path, setup.moodle, setup.full_path)
     if args.list_runs:
@@ -422,11 +499,13 @@ def run_runs_command(args, setup, pwd):
             print(f"     {record['timestamp']}: {_sizes(record)}")
         return 0
 
-    timestamp = args.pin_run or args.unpin_run or args.note_run
+    timestamp = args.pin_run or args.unpin_run or args.note_run or args.delete_run
     record = next((r for r in records if r["timestamp"] == timestamp), None)
     if record is None:
         logging.error(f"No run {timestamp!r} found. Available: {', '.join(r['timestamp'] for r in records) or 'none'}")
         return 1
+    if args.delete_run:
+        return delete_run(record, setup.moodle, setup.full_path, setup.dry_run, args.non_interactive)
     fields = {}
     if args.pin_run:
         fields["pinned"] = True

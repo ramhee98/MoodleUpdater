@@ -42,7 +42,8 @@ from modules.parallel_import import parse_jobs as parse_import_jobs
 from modules.rollback import (BEFORE_ROLLBACK, Rollback, code_root_of_backup, default_choice, describe_record,
                               dump_database_name, dump_prefix_problem, eligible_records, select_record,
                               validate_code_backup, validate_dump)
-from modules.run_records import clean_note, load_run_records, update_run_record, write_run_record
+from modules.run_records import (clean_note, foreign_wwwroot, load_run_records, site_origin, update_run_record,
+                                  write_run_record)
 from modules.service_manager import ServiceManager
 from modules.steps import run_step, run_steps_concurrently
 from modules.system_monitor import SystemMonitor
@@ -457,7 +458,7 @@ def read_db_settings(config, configphppath, non_interactive):
     return dbname, dbuser, dbpass, dbhost
 
 
-def choose_rollback_record(records, args, non_interactive):
+def choose_rollback_record(records, args, non_interactive, here=None):
     """The run record to restore: --rollback-run, or a choice from the list. Aborts
     if there is none or the choice is unclear."""
     if args.rollback_run:
@@ -472,7 +473,7 @@ def choose_rollback_record(records, args, non_interactive):
         sys.exit(1)
     print("Available runs to roll back to:")
     for number, record in enumerate(records, 1):
-        print(f"  {number}) {describe_record(record)}")
+        print(f"  {number}) {describe_record(record, here=here)}")
     default = str(default_choice(records) + 1)
     try:
         answer = input(f"Choose a run [{default}]: ").strip() or default
@@ -560,7 +561,7 @@ def delete_run(record, moodle, full_path, dry_run, non_interactive):
     if problems:
         logging.error(f"Not deleting run {timestamp}: {'; '.join(problems)}. Nothing was deleted.")
         return 1
-    logging.info(f"Run {timestamp}: {describe_record(record)}")
+    logging.info(f"Run {timestamp}: {describe_record(record, here=site_origin(os.path.join(full_path, 'config.php')))}")
     for key, path in files:
         size = tree_size(path) if os.path.isdir(path) else os.path.getsize(path)
         logging.info(f"  {'would delete' if dry_run else 'delete'} {key} {path} ({size / 1024 ** 3:.1f} GB)")
@@ -599,13 +600,14 @@ def run_runs_command(args, setup, pwd):
     """--list-runs, --pin-run, --unpin-run, --note-run, --delete-run. Returns the exit code."""
     folder_backup_path, _ = resolve_output_paths(setup.config, pwd)
     records = _instance_records(folder_backup_path, setup.moodle, setup.full_path)
+    here = site_origin(setup.configphppath)
     if args.list_runs:
         if not records:
             print(f"No runs of {setup.full_path} recorded in {folder_backup_path}.")
             return 0
         print(f"Runs of {setup.full_path} (newest first):")
         for number, record in enumerate(records, 1):
-            print(f"  {number}) {describe_record(record)}")
+            print(f"  {number}) {describe_record(record, here=here)}")
             print(f"     {record['timestamp']}: {_sizes(record)}")
         return 0
 
@@ -627,7 +629,7 @@ def run_runs_command(args, setup, pwd):
         return 1
     (changed,) = [r for r in load_run_records(folder_backup_path, setup.moodle)
                   if r["record_path"] == record["record_path"]]
-    logging.info(f"Updated run {timestamp}: {describe_record(changed)}")
+    logging.info(f"Updated run {timestamp}: {describe_record(changed, here=here)}")
     return 0
 
 
@@ -642,6 +644,8 @@ def run_rollback(args, setup, pwd):
     moodle, path, full_path = setup.moodle, setup.path, setup.full_path
     folder_backup_path, db_dump_path = resolve_output_paths(config, pwd)
     keep_backups = read_keep_backups(config)
+    # This server and site, read before anything is restored (--rollback-backup-config replaces config.php).
+    here = site_origin(setup.configphppath)
     logging.info(SEPARATOR)
     logging.info("ROLLBACK")
 
@@ -658,7 +662,7 @@ def run_rollback(args, setup, pwd):
                           f"of {full_path} found in {folder_backup_path}. Backups made before run records existed "
                           "can be restored with --rollback-backup <dir> and/or --rollback-dump <file>.")
             return 1
-        record = choose_rollback_record(records, args, non_interactive)
+        record = choose_rollback_record(records, args, non_interactive, here)
         backup_folder = record.get("backup_folder") if restore_code_wanted else None
         dump_file = record.get("dump_file") if restore_db_wanted else None
     if bool(backup_folder) != bool(dump_file):
@@ -723,6 +727,8 @@ def run_rollback(args, setup, pwd):
     other_wwwroot = backup_cfg.get('wwwroot') if (
         live_cfg.get('wwwroot') and backup_cfg.get('wwwroot')
         and live_cfg['wwwroot'].rstrip('/') != backup_cfg['wwwroot'].rstrip('/')) else None
+    # A recorded run of another site (also a database-only one, whose backup config.php is not read).
+    other_wwwroot = other_wwwroot or (foreign_wwwroot(record, here) if record else None)
     chown = (config.get('settings', 'chown_user', fallback="www-data"),
              config.get('settings', 'chown_group', fallback="www-data"))
 
@@ -802,7 +808,7 @@ def run_rollback(args, setup, pwd):
     logging.info(SEPARATOR)
     logging.info("The rollback will:")
     if record:
-        logging.info(f"  - restore the run {describe_record(record)}")
+        logging.info(f"  - restore the run {describe_record(record, here=here)}")
     if safety_dump:
         logging.info(f"  - first save a safety dump of database '{db[0]}' in {db_dump_path}")
         logging.info("    (the site is still up while it runs: changes made meanwhile are not in it)")
@@ -950,7 +956,7 @@ def run_rollback(args, setup, pwd):
             release_before=version_before[0], version_before=version_before[1],
             release_after=MoodleVersionChecker(full_path, None, None).get_local_version()[0],
             rolled_back_to=record["timestamp"] if record else None,
-            succeeded=not failed_steps, note=note, pinned=bool(args.pin),
+            succeeded=not failed_steps, note=note, pinned=bool(args.pin), **here,
         )
     if record_path:
         logging.info("Undo this rollback with: sudo python3 moodle_updater.py --rollback "
@@ -1426,6 +1432,7 @@ def main():
             skipped_tables=skip_tables if backup_manager.dump_file and skip_tables else None,
             without_files=True if backup_manager.backup_folder and full_backup and without_files else None,
             data_source=backup_manager.data_source,
+            **site_origin(configphppath),
         )
         if note:
             logging.info(f'Note of this run: "{note}"')

@@ -8,8 +8,11 @@ import json
 import logging
 import os
 import re
+import socket
 import tempfile
 import unicodedata
+
+from modules.config_manager import ConfigManager
 
 RECORD_FORMAT = 1
 NOTE_MAX = 200
@@ -79,18 +82,54 @@ def record_points_to_something(record, gone=()):
     return False
 
 
+def _one_line(text):
+    """text as one plain line: control and format characters (terminal escape
+    codes, newlines) become spaces and whitespace is collapsed."""
+    chars = [" " if unicodedata.category(c).startswith("C") else c for c in str(text)]
+    return " ".join("".join(chars).split())
+
+
 def clean_note(text):
-    """A note as one plain line: control and format characters (terminal escape
-    codes, newlines) become spaces, whitespace is collapsed, at most NOTE_MAX
-    characters. None if nothing is left."""
+    """A note as one plain line (see _one_line), at most NOTE_MAX characters. None
+    if nothing is left."""
     if text is None:
         return None
-    chars = [" " if unicodedata.category(c).startswith("C") else c for c in str(text)]
-    note = " ".join("".join(chars).split())
+    note = _one_line(text)
     if len(note) > NOTE_MAX:
         logging.warning(f"The note was cut to {NOTE_MAX} characters.")
         note = note[:NOTE_MAX].rstrip()
     return note or None
+
+
+def site_origin(configphppath):
+    """Where a run happens, as stored in its record: this machine's hostname and
+    the site's $CFG->wwwroot (None where unknown)."""
+    wwwroot = None
+    if configphppath and os.path.isfile(configphppath):
+        wwwroot = ConfigManager.read_moodle_config(configphppath).get("wwwroot")
+    return {"host": socket.gethostname() or None, "wwwroot": wwwroot.rstrip("/") if wwwroot else None}
+
+
+def _differs(recorded, current, fold=False):
+    """recorded (from a record) if it is known and not current; else None."""
+    if not isinstance(recorded, str) or not recorded.strip() or not current:
+        return None
+    a, b = recorded.rstrip("/"), current.rstrip("/")
+    if fold:
+        a, b = a.lower(), b.lower()
+    return None if a == b else _one_line(recorded.rstrip("/"))[:NOTE_MAX] or None
+
+
+def foreign_host(record, here):
+    """The hostname a run was made on, if it is not this machine's; None if it is,
+    or if either is unknown (records written before hosts were recorded)."""
+    return _differs(record.get("host"), (here or {}).get("host"), fold=True)
+
+
+def foreign_wwwroot(record, here):
+    """The site (wwwroot) a run was made of, if it is not this site's; None if it
+    is, or if either is unknown."""
+    return _differs(record.get("wwwroot"), (here or {}).get("wwwroot"))
 
 
 def update_run_record(record_path, **fields):

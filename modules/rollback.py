@@ -18,7 +18,7 @@ from modules.moodle_version import MoodleVersionChecker
 from modules.db_tuning import LOCAL_HOSTS
 from modules.late_tables import set_next_ids_sql
 from modules.parallel_import import index_sort_warning, load_dump, load_dump_single
-from modules.run_records import clean_note, load_run_records
+from modules.run_records import clean_note, foreign_host, foreign_wwwroot, load_run_records
 
 # Written by mysqldump/mariadb-dump as the last line of a complete dump.
 DUMP_COMPLETED_MARKER = "-- Dump completed"
@@ -146,8 +146,9 @@ def _age(timestamp, now=None):
     return f"{days} day{'s' if days != 1 else ''} ago"
 
 
-def describe_record(record, now=None):
-    """One line describing a run for the selection list."""
+def describe_record(record, now=None, here=None):
+    """One line describing a run for the selection list. With here (site_origin of
+    this server), a run made on another server or of another site says where."""
     try:
         when = datetime.datetime.strptime(record["timestamp"], "%Y-%m-%d-%H-%M-%S").strftime("%Y-%m-%d %H:%M")
     except ValueError:
@@ -170,6 +171,9 @@ def describe_record(record, now=None):
         status = f"  [before rollback to {target}" + ("" if record.get("succeeded") else ", rollback failed") + "]"
     else:
         status = "" if record.get("succeeded") else "  [update failed]"
+    origin = [o for o in (foreign_host(record, here), foreign_wwwroot(record, here)) if o]
+    if origin:
+        status += f"  [from {', '.join(origin)}]"
     if record.get("pinned"):
         status += "  [pinned]"
     note = clean_note(record.get("note")) if isinstance(record.get("note"), str) else None

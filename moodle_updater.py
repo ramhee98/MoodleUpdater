@@ -505,20 +505,72 @@ def _instance_records(folder_backup_path, moodle, full_path):
             if not r.get("moodle_path") or os.path.realpath(r["moodle_path"]) == wanted]
 
 
-def _sizes(record):
-    """'1.2 GB backup + 13.3 GB dump' for the files of a record that still exist."""
-    parts = []
+def _file_sizes(record):
+    """[(label, path, bytes)] for the files a record names; bytes is None for one
+    that no longer exists."""
+    sizes = []
     for key, label in (("backup_folder", "backup"), ("dump_file", "dump"), ("late_dump_file", "late dump")):
         path = record.get(key)
         if not path:
             continue
         if os.path.isdir(path) and not os.path.islink(path):
-            parts.append(f"{tree_size(path) / 1024 ** 3:.1f} GB {label}")
+            sizes.append((label, path, tree_size(path)))
         elif os.path.isfile(path) and not os.path.islink(path):
-            parts.append(f"{os.path.getsize(path) / 1024 ** 3:.1f} GB {label}")
+            sizes.append((label, path, os.path.getsize(path)))
         else:
-            parts.append(f"{label} removed")
-    return " + ".join(parts) or "no files"
+            sizes.append((label, path, None))
+    return sizes
+
+
+def _sizes(file_sizes):
+    """'1.2 GB backup + 13.3 GB dump' from _file_sizes."""
+    return " + ".join(f"{label} removed" if size is None else f"{size / 1024 ** 3:.1f} GB {label}"
+                      for label, _, size in file_sizes) or "no files"
+
+
+def _usage_summary(listed, locations):
+    """The lines under --list-runs: what the listed runs take up (listed: (record,
+    _file_sizes) pairs; a file named by several records counts once) and the free
+    space where backups and dumps are written (locations: (label, path) pairs)."""
+    gb = 1024 ** 3
+    seen, backups, dumps, pinned = set(), 0, 0, 0
+    for record, file_sizes in listed:
+        for label, path, size in file_sizes:
+            if size is None or os.path.realpath(path) in seen:
+                continue
+            seen.add(os.path.realpath(path))
+            if label == "backup":
+                backups += size
+            else:
+                dumps += size
+            if record.get("pinned"):
+                pinned += size
+    total = (f"Total: {(backups + dumps) / gb:.1f} GB in {len(listed)} run(s): "
+             f"{backups / gb:.1f} GB backups, {dumps / gb:.1f} GB dumps")
+    if pinned:
+        total += f"; {pinned / gb:.1f} GB of it pinned"
+    lines = [total]
+    # One entry per file system: backups and dumps often share one.
+    devices = {}
+    for label, path in locations:
+        try:
+            device = os.stat(path).st_dev
+        except OSError:
+            continue
+        if device in devices:
+            devices[device][1].append(label)
+        else:
+            devices[device] = (path, [label])
+    free = []
+    for path, labels in devices.values():
+        try:
+            available = shutil.disk_usage(path).free
+        except OSError:
+            continue
+        free.append(f"{available / gb:.1f} GB on {path.rstrip('/') or '/'} ({' and '.join(labels)})")
+    if free:
+        lines.append(f"Free: {', '.join(free)}")
+    return lines
 
 
 def run_files(record, moodle):
@@ -598,7 +650,7 @@ def delete_run(record, moodle, full_path, dry_run, non_interactive):
 
 def run_runs_command(args, setup, pwd):
     """--list-runs, --pin-run, --unpin-run, --note-run, --delete-run. Returns the exit code."""
-    folder_backup_path, _ = resolve_output_paths(setup.config, pwd)
+    folder_backup_path, db_dump_path = resolve_output_paths(setup.config, pwd)
     records = _instance_records(folder_backup_path, setup.moodle, setup.full_path)
     here = site_origin(setup.configphppath)
     if args.list_runs:
@@ -606,9 +658,14 @@ def run_runs_command(args, setup, pwd):
             print(f"No runs of {setup.full_path} recorded in {folder_backup_path}.")
             return 0
         print(f"Runs of {setup.full_path} (newest first):")
+        listed = []
         for number, record in enumerate(records, 1):
+            file_sizes = _file_sizes(record)
+            listed.append((record, file_sizes))
             print(f"  {number}) {describe_record(record, here=here)}")
-            print(f"     {record['timestamp']}: {_sizes(record)}")
+            print(f"     {record['timestamp']}: {_sizes(file_sizes)}")
+        for line in _usage_summary(listed, (("backups", folder_backup_path), ("dumps", db_dump_path))):
+            print(line)
         return 0
 
     timestamp = args.pin_run or args.unpin_run or args.note_run or args.delete_run
